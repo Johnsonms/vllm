@@ -462,6 +462,54 @@ def _silu_and_mul_native(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@functools.cache
+def _r16_mod():
+    """Gated MXFP8-quant epilogue that rounds where the unfused path does:
+    gate/up to BF16 before SiLU, the product to BF16 before quantization."""
+    from cutlass import BFloat16, Float32
+    from quack.activation import gate_fn_map
+    from quack.epilogue.frontend import gemm_epilogue
+    from quack.epilogue.math import F2, unpack
+    from quack.epilogue.ops import Scalar, TileStore
+    from quack.epilogue.quantize_out import BlockScaleFactorStore
+
+    swiglu = gate_fn_map["swiglu"]
+
+    def bf16(v):
+        if isinstance(v, tuple):
+            return F2(bf16(v[0]), bf16(v[1]))
+        return v.to(BFloat16).to(Float32)
+
+    @gemm_epilogue(
+        outputs=(
+            TileStore(
+                "postact", gated=True,
+                quant=BlockScaleFactorStore("postact_sf", output="postact"),
+            ),
+        ),
+        extra_ops=(Scalar("sfd_norm_const"),),
+        mode="acc_pair",
+    )
+    def swiglu_mxfp8_r16(acc):
+        gate, up = unpack(acc)
+        return {"postact": bf16(swiglu(bf16(gate), bf16(up)))}
+
+    return swiglu_mxfp8_r16
+
+
+def _q128_as_mx(x: torch.Tensor):
+    """Bisect helper: the DeepGEMM path's activation quant (1x128, UE8M0) with
+    each scale replicated to its four 1x32 MXFP8 groups (bit-identical FP8)."""
+    from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+        per_token_group_quant_fp8,
+    )
+
+    q, s = per_token_group_quant_fp8(x, _GROUP, column_major_scales=False, use_ue8m0=True)
+    e = (torch.log2(s.float()).round() + 127).to(torch.uint8)
+    e = e.repeat_interleave(_GROUP // _SF_VEC, dim=1)
+    return q, _swizzle(e).view(torch.float8_e8m0fnu)
+
+
 def _deepgemm_mlp(
     x: torch.Tensor,
     w_gate_up: torch.Tensor,
@@ -532,10 +580,65 @@ def _quack_fp8_mlp_impl(
     rm = (M + 127) // 128
     cfg_gate_up, cfg_down = _bucket_configs(M)
 
-    # FlashInfer's swizzled scale layout is byte-identical to QuACK's blocked
-    # scale atoms, so the scales are passed as views.
-    q, sf = mxfp8_quantize(x, True)
-    x_sf = sf.view(e8).view(rm, k // _GROUP, 32, 4, 4)
+    import os as _os
+
+    _variant = _os.environ.get("QFP8_VARIANT", "")
+    if _variant in ("r16", "r16x128"):
+        if _variant == "r16x128":
+            q, x_sf = _q128_as_mx(x)
+        else:
+            q, sf = mxfp8_quantize(x, True)
+            x_sf = sf.view(e8).view(rm, k // _GROUP, 32, 4, 4)
+        act = torch.empty((M, inter), dtype=e4, device=x.device)
+        act_sf = torch.empty((rm, inter // _GROUP, 32, 4, 4), dtype=e8, device=x.device)
+        kw = {"concat_layout": ("B",)} if _quack_has_concat_quant_postact() else {}
+        _r16_mod()(
+            q, W_gate_up.qdata.mT, out={"postact": act}, store_d=False, tuned=False,
+            config=cfg_gate_up, postact_sf=act_sf.unsqueeze(0),
+            SFA=x_sf.unsqueeze(0), SFB=W_gate_up.scale.unsqueeze(0),
+            bs_format_a="mxfp8_e4m3", bs_format_b="mxfp8_e4m3", **kw,
+        )
+        out = torch.empty((M, hidden), dtype=x.dtype, device=x.device)
+        identity_epi(
+            act, W_down.qdata.mT, out={"D": out}, tuned=False, config=cfg_down,
+            SFA=act_sf.unsqueeze(0), SFB=W_down.scale.unsqueeze(0),
+            bs_format_a="mxfp8_e4m3", bs_format_b="mxfp8_e4m3",
+        )
+        return out
+    if _variant in ("x128", "x128_unfused", "unf32"):
+        q, x_sf = _q128_as_mx(x)
+    else:
+        # FlashInfer's swizzled scale layout is byte-identical to QuACK's blocked
+        # scale atoms, so the scales are passed as views.
+        q, sf = mxfp8_quantize(x, True)
+        x_sf = sf.view(e8).view(rm, k // _GROUP, 32, 4, 4)
+    if _variant in ("x128_unfused", "unf32", "in32unf"):
+        # Unfused middle: BF16 gate_up from a plain MXFP8 GEMM, SiLU-and-mul as
+        # the pass matched it, then 1x128 UE8M0 quant replicated to 1x32.
+        sfb_gu = _mx_scale(w_gate_up, ws_gate_up, gated=False).view(e8)
+        gate_up = torch.empty((M, n2), dtype=x.dtype, device=x.device)
+        identity_epi(
+            q, w_gate_up.mT, out={"D": gate_up}, tuned=False, config=cfg_down,
+            SFA=x_sf.unsqueeze(0), SFB=sfb_gu.unsqueeze(0),
+            bs_format_a="mxfp8_e4m3", bs_format_b="mxfp8_e4m3",
+        )
+        if silu_custom_op:
+            a16 = torch.empty((M, inter), dtype=x.dtype, device=x.device)
+            torch.ops._C.silu_and_mul(a16, gate_up)
+        else:
+            a16 = _silu_and_mul_native(gate_up)
+        if _variant == "unf32":
+            act, sf2 = mxfp8_quantize(a16, True)
+            act_sf = sf2.view(e8).view(rm, inter // _GROUP, 32, 4, 4)
+        else:
+            act, act_sf = _q128_as_mx(a16)
+        out = torch.empty((M, hidden), dtype=x.dtype, device=x.device)
+        identity_epi(
+            act, W_down.qdata.mT, out={"D": out}, tuned=False, config=cfg_down,
+            SFA=act_sf.unsqueeze(0), SFB=W_down.scale.unsqueeze(0),
+            bs_format_a="mxfp8_e4m3", bs_format_b="mxfp8_e4m3",
+        )
+        return out
     act = torch.empty((M, inter), dtype=e4, device=x.device)
     act_sf = torch.empty((rm, inter // _GROUP, 32, 4, 4), dtype=e8, device=x.device)
     fmt = {"bs_format_a": "mxfp8_e4m3", "bs_format_b": "mxfp8_e4m3"}
