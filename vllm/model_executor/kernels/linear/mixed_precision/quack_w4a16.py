@@ -33,19 +33,16 @@ logger = init_logger(__name__)
 
 _GROUP_SIZE = 128
 # quack-kernels 0.6.5 caches the split-k workspace per exact M and never frees
-# it. Split-k is only allowed up to this M, and split-k calls round M up to a
-# CUDA graph size (`_split_k_rows`), so at most 19 workspaces per shape exist
-# even when batches run eagerly. (A bounded, grow-only cache is proposed in
-# QuACK; once released, the rounding and this limit can go.)
-# The workspace is also process-global and not per stream (0.6.5 keys it on
-# N, M and the tiles, not K): two split-k calls with the same key must not run
-# concurrently on different streams. This kernel is only selected for shapes
-# with a table, and the shipped tables are for dense Qwen3 models, which run
-# every linear on one compute stream (DBO micro-batches share it). Before adding
-# tables for a model that overlaps AWQ linears on two streams (MoE shared
-# experts on the aux stream next to the router; Cohere2-MoE's attention/MoE
-# dual stream), require a QuACK with per-stream split-k workspaces.
-_SPLIT_K_MAX_M = 128
+# it, and that workspace is process-global, not per stream. With such a QuACK
+# (`_legacy_split_k_workspace()`), split-k runs only up to this M (table rows
+# above it fall back to split_k=1), and split-k calls round M up to a CUDA graph
+# size (`_split_k_rows`), so at most 19 workspaces per shape exist even when
+# batches run eagerly. Two split-k calls with the same key must then not run
+# concurrently on different streams; the shipped tables are for dense Qwen3
+# models, which run every linear on one compute stream.
+# Newer QuACK (gemm_runtime, Dao-AILab/quack@68f3bb2) allocates the split-k
+# scratch per call, so there is no M limit, no padding and no stream caveat.
+_LEGACY_SPLIT_K_MAX_M = 128
 _CONFIG_DIR = os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(__file__)))),
     "layers",
@@ -82,13 +79,21 @@ def get_quack_w4a16_configs(n: int, k: int) -> W4A16Configs | None:
     configs = tuple(
         sorted((int(m), c["tile_m"], c["tile_n"], c["split_k"]) for m, c in raw.items())
     )
-    for m_max, _, _, split_k in configs:
-        if split_k > 1 and m_max > _SPLIT_K_MAX_M:
-            raise ValueError(
-                f"{path}: split_k={split_k} at M<={m_max}; split-k is only "
-                f"allowed up to M={_SPLIT_K_MAX_M}"
-            )
+    if _legacy_split_k_workspace():
+        # Split-k above the legacy limit would leak a workspace per new M.
+        configs = tuple(
+            (m, tm, tn, sk if m <= _LEGACY_SPLIT_K_MAX_M else 1)
+            for m, tm, tn, sk in configs
+        )
     return configs
+
+
+@functools.cache
+def _legacy_split_k_workspace() -> bool:
+    """True for a QuACK that keeps one split-k workspace per M (0.6.5)."""
+    import quack.gemm_w4
+
+    return hasattr(quack.gemm_w4, "_splitk_buf_cache")
 
 
 def _split_k_rows(m: int) -> int:
@@ -130,7 +135,7 @@ def _quack_w4a16_mm(
     configs = get_quack_w4a16_configs(n, k)
     assert configs is not None, f"no QuACK W4A16 config for N={n}, K={k}"
     tile_m, tile_n, split_k = _select(configs, m)
-    m_run = _split_k_rows(m) if split_k > 1 else m
+    m_run = _split_k_rows(m) if split_k > 1 and _legacy_split_k_workspace() else m
     if m_run != m:
         x = torch.nn.functional.pad(x, (0, 0, 0, m_run - m))
     out = torch.empty((m_run, n), dtype=torch.bfloat16, device=x.device)

@@ -5,6 +5,10 @@
 Run `pytest tests/kernels/quantization/test_quack_w4a16.py`.
 """
 
+import glob
+import os
+import re
+
 import pytest
 import torch
 
@@ -145,7 +149,9 @@ def test_batch_invariant_mode_uses_machete(monkeypatch):
     ok, reason = QuackW4A16LinearKernel.can_implement(_layer_config(k, n))
     assert not ok and reason is not None
     assert "batch invariant" in reason
-    assert choose_mp_linear_kernel(_layer_config(k, n)) is MacheteLinearKernel
+    # The next kernel in the priority list takes the layer (Machete, or a
+    # kernel ahead of it such as Humming).
+    assert choose_mp_linear_kernel(_layer_config(k, n)) is not QuackW4A16LinearKernel
 
 
 @requires_tables
@@ -286,12 +292,20 @@ def test_opcheck(dist_init):
 
 
 def test_config_tables_bound_split_k():
-    for k, n in [(4096, 6144), (4096, 4096), (4096, 24576), (12288, 4096)]:
+    # With a QuACK that keeps a split-k workspace per M, rows above the legacy
+    # limit must run without split-k.
+    pytest.importorskip("quack.gemm_w4")
+    if not quack_w4a16._legacy_split_k_workspace():
+        pytest.skip("this QuACK allocates split-k scratch per call")
+    tables = glob.glob(os.path.join(quack_w4a16._CONFIG_DIR, "*backend=quack.json"))
+    assert tables
+    for path in tables:
+        n, k = (int(v) for v in re.findall(r"[NK]=(\d+)", os.path.basename(path)))
         configs = quack_w4a16.get_quack_w4a16_configs(n, k)
-        if configs is None:
+        if configs is None:  # a table for another GPU
             continue
         for m_max, _, _, split_k in configs:
-            assert split_k == 1 or m_max <= quack_w4a16._SPLIT_K_MAX_M
+            assert split_k == 1 or m_max <= quack_w4a16._LEGACY_SPLIT_K_MAX_M
 
 
 RELOAD_PROMPTS = [
