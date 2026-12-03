@@ -41,7 +41,13 @@ _GROUP_SIZE = 128
 # concurrently on different streams; the shipped tables are for dense Qwen3
 # models, which run every linear on one compute stream.
 # Newer QuACK (gemm_runtime, Dao-AILab/quack@68f3bb2) allocates the split-k
-# scratch per call, so there is no M limit, no padding and no stream caveat.
+# scratch per call, so there is no M limit, no padding and no stream caveat,
+# but every split-k call then launches a zero-fill kernel for the turnstiles
+# (~1.5 us on H100, about 2% of Qwen3-8B-AWQ decode). QuACK versions with
+# `gemm_w4a16_split_k_buffers` take caller-owned buffers instead: the kernel
+# leaves the turnstiles at 0, so vLLM keeps one zeroed buffer per (shape, M,
+# tiles) and reuses it (`_split_k_buffers`); M is rounded up as for the legacy
+# cache, and the same single-stream caveat applies.
 _LEGACY_SPLIT_K_MAX_M = 128
 _CONFIG_DIR = os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(__file__)))),
@@ -115,6 +121,35 @@ def _select(configs: W4A16Configs, m: int) -> tuple[int, int, int]:
 
 
 @functools.cache
+def _caller_split_k_buffers() -> bool:
+    """True for a QuACK whose gemm_w4a16 takes caller-owned split-k buffers."""
+    import quack.gemm_w4
+
+    return hasattr(quack.gemm_w4, "gemm_w4a16_split_k_buffers")
+
+
+_split_k_buffer_cache: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _split_k_buffers(
+    m: int, n: int, tile_m: int, tile_n: int, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Zeroed (semaphore, workspace) reused across calls and CUDA-graph
+    replays. Created eagerly (vLLM runs each graph size eagerly before capture);
+    a first use during capture falls back to QuACK's per-call scratch."""
+    key = (device, n, m, tile_m, tile_n)
+    bufs = _split_k_buffer_cache.get(key)
+    if bufs is None:
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        from quack.gemm_w4 import gemm_w4a16_split_k_buffers
+
+        bufs = gemm_w4a16_split_k_buffers(m, n, tile_m, tile_n, device=device)
+        _split_k_buffer_cache[key] = bufs
+    return bufs
+
+
+@functools.cache
 def _quack_w4a16_available() -> bool:
     try:
         from quack.gemm_w4 import gemm_w4a16  # noqa: F401
@@ -135,10 +170,17 @@ def _quack_w4a16_mm(
     configs = get_quack_w4a16_configs(n, k)
     assert configs is not None, f"no QuACK W4A16 config for N={n}, K={k}"
     tile_m, tile_n, split_k = _select(configs, m)
-    m_run = _split_k_rows(m) if split_k > 1 and _legacy_split_k_workspace() else m
+    reuse = split_k > 1 and _caller_split_k_buffers()
+    pad = split_k > 1 and (_legacy_split_k_workspace() or reuse)
+    m_run = _split_k_rows(m) if pad else m
     if m_run != m:
         x = torch.nn.functional.pad(x, (0, 0, 0, m_run - m))
     out = torch.empty((m_run, n), dtype=torch.bfloat16, device=x.device)
+    extra = {}
+    if reuse:
+        bufs = _split_k_buffers(m_run, n, tile_m, tile_n, x.device)
+        if bufs is not None:
+            extra["split_k_buffers"] = bufs
     gemm_w4a16(
         x.contiguous(),
         w_blob,
@@ -148,6 +190,7 @@ def _quack_w4a16_mm(
         tile_m=tile_m,
         tile_n=tile_n,
         split_k=split_k,
+        **extra,
     )
     return out[:m]
 
