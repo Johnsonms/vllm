@@ -68,9 +68,32 @@ SM103_SKINNY_FP8_BLOCK_GEMM_PLANS: dict[tuple[int, int], SkinnyFp8BlockGemmPlan]
     },
 }
 
+# B200 (SM100), Qwen3.6-35B-A3B TP1 local shapes. Comment: speedup of the best
+# block_size / outputs_per_block over FlashInfer TRT-LLM (CUDA graph replay,
+# cold L2). Only the TP1 shapes are listed: on SM103 the TP2 1-token entries
+# lost end to end despite their isolated wins.
+SM100_SKINNY_FP8_BLOCK_GEMM_PLANS: dict[tuple[int, int], SkinnyFp8BlockGemmPlan] = {
+    (2048, 4096): {
+        1: C(1, 256, 2, 4096),  # 2.91x
+        2: C(2, 128, 2, 4096),  # 2.40x
+        4: C(4, 64, 2, 4096),  # 1.60x
+    },
+    (1024, 2048): {
+        1: C(1, 128, 2, 2048),  # 3.18x
+        2: C(2, 64, 2, 2048),  # 2.90x
+        4: C(4, 128, 2, 2048),  # 2.26x
+    },
+    (2048, 512): {
+        1: C(1, 32, 2, 512),  # 1.38x
+        2: C(2, 32, 2, 512),  # 1.34x
+        4: C(4, 32, 2, 512),  # 1.21x
+    },
+}
+
 SKINNY_FP8_BLOCK_GEMM_PLANS_BY_CAPABILITY: dict[
     tuple[int, int] | None, dict[tuple[int, int], SkinnyFp8BlockGemmPlan]
 ] = {
+    (10, 0): SM100_SKINNY_FP8_BLOCK_GEMM_PLANS,
     # Measured on B300 only; other devices keep CUTLASS until swept.
     (10, 3): SM103_SKINNY_FP8_BLOCK_GEMM_PLANS,
 }
