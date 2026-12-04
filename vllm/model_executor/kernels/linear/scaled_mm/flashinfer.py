@@ -444,6 +444,11 @@ class FlashInferTrtllmFp8BlockScaledDynamicKernel(Fp8BlockScaledDynamicMMLinearK
         # Both branches take column-major group-128 activation scales.
         self.quant_fp8 = self.fallback.quant_fp8
 
+    def input_quant_key(self) -> QuantKey | None:
+        # Both branches accept the producer-quantized activation the CUTLASS
+        # kernel accepts: column-major (M, K // 128) scales.
+        return CutlassFp8BlockScaledMMKernel.input_quant_key(self)
+
     def apply_block_scaled_mm(
         self,
         A: torch.Tensor,
