@@ -325,3 +325,61 @@ def test_geglu_falls_back_to_gelu_tanh_and_mul(monkeypatch):
     w = torch.randn(2 * 3072, 1024, device="cuda", dtype=torch.bfloat16) * 0.02
     out = torch.ops.vllm.quack_gemm_geglu(x, w)
     torch.testing.assert_close(out, _unfused_geglu(x, w), atol=0, rtol=0)
+
+
+def _eager_hook_config(**compilation):
+    from vllm.config import CompilationConfig, VllmConfig
+    from vllm.config.compilation import CompilationMode, PassConfig
+
+    compilation.setdefault("mode", CompilationMode.NONE)
+    pass_config = PassConfig(fuse_gemm_swiglu_quack=True, quack_swiglu_min_tokens=64)
+    return VllmConfig(
+        compilation_config=CompilationConfig(pass_config=pass_config, **compilation)
+    )
+
+
+def test_eager_hook_gate():
+    """The eager MLP hook is on only without torch.compile (the Inductor pass
+    covers compiled models) and never below the largest CUDA-graph size."""
+    from vllm.config import set_current_vllm_config
+    from vllm.config.compilation import CompilationMode
+    from vllm.model_executor.layers.quack_swiglu import eager_gate_up_min_tokens
+
+    cfg = _eager_hook_config()
+    with set_current_vllm_config(cfg):
+        assert eager_gate_up_min_tokens() == 64
+        cfg.compilation_config.max_cudagraph_capture_size = 512
+        assert eager_gate_up_min_tokens() == 513
+    with set_current_vllm_config(_eager_hook_config(mode=CompilationMode.VLLM_COMPILE)):
+        assert eager_gate_up_min_tokens() is None
+
+
+@pytest.mark.parametrize("M", [1, 63, 64, 1000])
+def test_qwen3moe_mlp_eager_hook(dist_init, M):
+    """Qwen3MoeMLP with the hook matches the unfused MLP exactly below the
+    gate and is at least as close to an FP32 reference above it."""
+    from vllm.config import set_current_vllm_config
+    from vllm.model_executor.models.qwen3_moe import Qwen3MoeMLP
+
+    hidden, inter = 1024, 3072
+    torch.manual_seed(0)
+    with set_current_vllm_config(_eager_hook_config()), torch.device("cuda"):
+        torch.set_default_dtype(torch.bfloat16)
+        try:
+            mlp = Qwen3MoeMLP(hidden, inter, "silu", quack_eager_gate_up=True)
+            plain = Qwen3MoeMLP(hidden, inter, "silu")
+        finally:
+            torch.set_default_dtype(torch.float32)
+    assert mlp.quack_min_tokens == 64 and plain.quack_min_tokens is None
+    for p in mlp.parameters():
+        p.data.normal_(0, hidden**-0.5)
+    plain.load_state_dict(mlp.state_dict())
+    x = torch.randn(M, hidden, device="cuda", dtype=torch.bfloat16)
+    with torch.no_grad():
+        y, y_plain = mlp(x), plain(x)
+    if M < 64:
+        torch.testing.assert_close(y, y_plain, rtol=0, atol=0)
+        return
+    w_down = mlp.down_proj.weight.float()
+    ref = _ref_fp32(x, mlp.gate_up_proj.weight) @ w_down.t()
+    assert _rel(y, ref) <= _rel(y_plain, ref)

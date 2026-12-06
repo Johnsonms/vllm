@@ -381,6 +381,9 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
                 quant_config=quant_config,
                 prefix=f"{prefix}.mlp",
                 reduce_results=not self.use_fused_allreduce_norm,
+                # Breakable CUDA graphs run this model without torch.compile,
+                # so the QuACK gate_up fusion pass never sees it.
+                quack_eager_gate_up=True,
             )
         else:
             raise ValueError(f"Invalid model_type {config.model_type}")

@@ -55,6 +55,10 @@ from vllm.model_executor.layers.linear import (
     RowParallelLinear,
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.layers.quack_swiglu import (
+    eager_gate_up_min_tokens,
+    quack_gate_up_act,
+)
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -99,6 +103,7 @@ class Qwen3MoeMLP(nn.Module):
         is_sequence_parallel: bool = False,
         disable_tp: bool = False,
         prefix: str = "",
+        quack_eager_gate_up: bool = False,
     ) -> None:
         super().__init__()
         disable_tp = disable_tp or is_sequence_parallel
@@ -125,10 +130,18 @@ class Qwen3MoeMLP(nn.Module):
             )
         self.act_fn = SiluAndMul()
         self.expert_gate = expert_gate
+        # QuACK gate_up GEMM + SiLU-and-mul for models that skip torch.compile
+        # (the Inductor pass covers the rest); None when off. See
+        # quack_swiglu.eager_gate_up_min_tokens.
+        self.quack_min_tokens = (
+            eager_gate_up_min_tokens() if quack_eager_gate_up else None
+        )
 
     def forward(self, x):
-        gate_up, _ = self.gate_up_proj(x)
-        out = maybe_fused_act_quant(self.act_fn, gate_up, self.down_proj)
+        out = quack_gate_up_act(x, self.gate_up_proj, self.quack_min_tokens)
+        if out is None:
+            gate_up, _ = self.gate_up_proj(x)
+            out = maybe_fused_act_quant(self.act_fn, gate_up, self.down_proj)
         out, _ = self.down_proj(out)
 
         if self.expert_gate is not None:

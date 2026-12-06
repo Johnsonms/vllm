@@ -421,3 +421,71 @@ direct_register_custom_op(
     op_func=_quack_gemm_geglu_impl,
     fake_impl=_quack_gemm_swiglu_fake,
 )
+
+
+# Eager MLP hook. Models that are not torch.compiled (breakable CUDA graphs,
+# which Qwen3.5 uses by default on CUDA, or enforce-eager) never run the
+# Inductor pass above, so their gate_up GEMM + SiLU-and-mul stays unfused even
+# with `fuse_gemm_swiglu_quack` on. A model can call `quack_gate_up_act` from
+# its MLP instead.
+
+
+def eager_gate_up_min_tokens() -> int | None:
+    """Smallest row count for which an MLP may call `quack_gate_up_act`, or
+    None when the eager hook is off. On only with `fuse_gemm_swiglu_quack`,
+    QuACK available, batch invariance off, an unquantized model, and no
+    torch.compile for the model (compilation mode NONE), so it never overlaps
+    with the Inductor pass. With CUDA graphs, rows up to the largest capture
+    size keep the unfused path, so no QuACK kernel is compiled or captured
+    inside a graph: decode is unchanged and only eager prefill batches fuse."""
+    from vllm import envs
+    from vllm.config import get_current_vllm_config_or_none
+    from vllm.config.compilation import CompilationMode, CUDAGraphMode
+
+    vllm_config = get_current_vllm_config_or_none()
+    if vllm_config is None:
+        return None
+    cc = vllm_config.compilation_config
+    model_config = vllm_config.model_config
+    if (
+        not cc.pass_config.fuse_gemm_swiglu_quack
+        or cc.mode != CompilationMode.NONE
+        or envs.VLLM_BATCH_INVARIANT
+        or (model_config is not None and model_config.quantization is not None)
+        or not quack_swiglu_available()
+    ):
+        return None
+    min_tokens = resolved_min_tokens(vllm_config)
+    if cc.cudagraph_mode not in (None, CUDAGraphMode.NONE):
+        min_tokens = max(min_tokens, (cc.max_cudagraph_capture_size or 0) + 1)
+    return min_tokens
+
+
+def quack_gate_up_act(
+    x: torch.Tensor,
+    gate_up_proj: torch.nn.Module,
+    min_tokens: int | None,
+    activation: str = "swiglu",
+) -> torch.Tensor | None:
+    """`act(gate) * up` of `gate_up_proj(x)` on QuACK's gated GEMM, or None
+    when the caller must run its unfused path: hook off, fewer than
+    `min_tokens` rows, a non-2-D input, or a gate_up layer that is not a plain
+    unquantized `[gate; up]` weight without bias (quantized, LoRA-wrapped)."""
+    if min_tokens is None or x.dim() != 2 or x.shape[0] < min_tokens:
+        return None
+    from vllm.model_executor.layers.linear import (
+        MergedColumnParallelLinear,
+        UnquantizedLinearMethod,
+    )
+
+    if (
+        not isinstance(gate_up_proj, MergedColumnParallelLinear)
+        or not isinstance(gate_up_proj.quant_method, UnquantizedLinearMethod)
+        or gate_up_proj.bias is not None
+    ):
+        return None
+    if activation == "swiglu":
+        return torch.ops.vllm.quack_gemm_swiglu(x, gate_up_proj.weight)
+    if activation == "geglu":
+        return torch.ops.vllm.quack_gemm_geglu(x, gate_up_proj.weight)
+    raise ValueError(f"unsupported activation {activation!r}")
