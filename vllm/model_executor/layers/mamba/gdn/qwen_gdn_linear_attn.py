@@ -1003,9 +1003,10 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 persistent=False,
             )
         self.vllm_config = vllm_config
-        # The FlashInfer, Triton/FLA and SYCL prefills emit mid-prefill states,
-        # so a prefix-cache checkpoint needs no split prefill. SYCL writes them
-        # straight into the cache, without the exporter. AITER FlyDSL instead
+        # The FlashInfer, Triton/FLA, CuTe DSL and SYCL prefills emit
+        # mid-prefill states, so a prefix-cache checkpoint needs no split
+        # prefill. SYCL writes them straight into the cache, without the
+        # exporter. AITER FlyDSL instead
         # runs the Triton/FLA prefill for steps that carry a checkpoint.
         self._checkpoint_alignment: int | None = None
         if vllm_config.cache_config.enable_prefix_caching:
@@ -1016,9 +1017,11 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 # prefix-cache grid bounds the states emitted.
                 self.requires_grid_checkpoint_alignment = True
             elif (
-                self.gdn_prefill_backend in ("triton", "aiter_flydsl")
+                self.gdn_prefill_backend in ("triton", "aiter_flydsl", "cutedsl")
                 and current_platform.is_cuda_alike()
             ):
+                # CuTe DSL stores the state entering a 64-token chunk, as
+                # Triton/FLA does.
                 self._checkpoint_alignment = FLA_CHUNK_SIZE
             elif (
                 current_platform.is_cpu()
@@ -1910,6 +1913,29 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             )
             if self.gdn_prefill_backend == "flashinfer":
                 self._warmup_flashinfer_prefill_variants(q, k, v, g, beta, state)
+            elif self._exports_checkpoints and self.gdn_prefill_backend == "cutedsl":
+                # Storing checkpoints is a kernel variant of its own.
+                from vllm.model_executor.layers.mamba.ops.gdn_chunk_cutedsl import (
+                    chunk_gated_delta_rule_cutedsl,
+                )
+
+                (checkpoint_state,) = current_workspace_manager().get_simultaneous(
+                    self._checkpoint_buffer_spec
+                )
+                assert chunk_indices is not None and chunk_offsets is not None
+                chunk_gated_delta_rule_cutedsl(
+                    q=q,
+                    k=k,
+                    v=v,
+                    g=g,
+                    beta=beta,
+                    initial_state=state,
+                    cu_seqlens=cu_seqlens,
+                    chunk_indices=chunk_indices,
+                    chunk_offsets=chunk_offsets,
+                    checkpoint_state=checkpoint_state[:1],
+                    checkpoint_offsets=torch.zeros(1, device=device, dtype=torch.int32),
+                )
             elif self._exports_checkpoints:
                 # Storing checkpoints is a kernel variant of its own.
                 (checkpoint_state,) = current_workspace_manager().get_simultaneous(
@@ -2818,14 +2844,14 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         conv_state: torch.Tensor,
         conv_input: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Triton/FLA chunked prefill that exports the batch's internal
-        prefill checkpoints.
+        """Triton/FLA (or CuTe DSL) chunked prefill that exports the batch's
+        internal prefill checkpoints.
 
         The kernel stores each checkpoint's recurrent state in a per-sequence
         buffer, which the exporter moves into the checkpoint block together
         with the conv window. Returns the output and the rows' final states.
         """
-        assert self.gdn_prefill_backend in ("triton", "aiter_flydsl")
+        assert self.gdn_prefill_backend in ("triton", "aiter_flydsl", "cutedsl")
         checkpoint = attn_metadata.checkpoint
         assert checkpoint is not None
         assert attn_metadata.prefill_state_indices is not None
@@ -2844,21 +2870,42 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         checkpoint_state = checkpoint_state[:num_rows]
         # The prefill kernel runs the trailing checkpoint rows.
         first = num_rows - initial_state.shape[0]
-        core_out, final_state = fla_chunk_gated_delta_rule(
-            q=q,
-            k=k,
-            v=v,
-            g=g,
-            beta=beta,
-            initial_state=initial_state,
-            output_final_state=True,
-            cu_seqlens=attn_metadata.prefill_query_start_loc,
-            chunk_indices=attn_metadata.chunk_indices,
-            chunk_offsets=attn_metadata.chunk_offsets,
-            use_qk_l2norm_in_kernel=False,
-            checkpoint_state=checkpoint_state[first:],
-            checkpoint_offsets=checkpoint.checkpoint_offsets[first:],
-        )
+        if self.gdn_prefill_backend == "cutedsl":
+            from vllm.model_executor.layers.mamba.ops.gdn_chunk_cutedsl import (
+                chunk_gated_delta_rule_cutedsl,
+            )
+
+            assert attn_metadata.chunk_indices is not None
+            assert attn_metadata.chunk_offsets is not None
+            core_out, final_state = chunk_gated_delta_rule_cutedsl(
+                q=q,
+                k=k,
+                v=v,
+                g=g,
+                beta=beta,
+                initial_state=initial_state,
+                cu_seqlens=attn_metadata.prefill_query_start_loc,
+                chunk_indices=attn_metadata.chunk_indices,
+                chunk_offsets=attn_metadata.chunk_offsets,
+                checkpoint_state=checkpoint_state[first:],
+                checkpoint_offsets=checkpoint.checkpoint_offsets[first:],
+            )
+        else:
+            core_out, final_state = fla_chunk_gated_delta_rule(
+                q=q,
+                k=k,
+                v=v,
+                g=g,
+                beta=beta,
+                initial_state=initial_state,
+                output_final_state=True,
+                cu_seqlens=attn_metadata.prefill_query_start_loc,
+                chunk_indices=attn_metadata.chunk_indices,
+                chunk_offsets=attn_metadata.chunk_offsets,
+                use_qk_l2norm_in_kernel=False,
+                checkpoint_state=checkpoint_state[first:],
+                checkpoint_offsets=checkpoint.checkpoint_offsets[first:],
+            )
         self._checkpoint_exporter.export(
             checkpoint,
             raw_qkv=conv_input,

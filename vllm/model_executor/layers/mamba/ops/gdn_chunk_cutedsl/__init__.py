@@ -153,6 +153,8 @@ def chunk_gated_delta_rule_cutedsl(
     chunk_indices: torch.Tensor,
     chunk_offsets: torch.Tensor,
     core_attn_out: torch.Tensor | None = None,
+    checkpoint_state: torch.Tensor | None = None,
+    checkpoint_offsets: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run the GDN chunk CuteDSL prefill kernels.
 
@@ -167,6 +169,13 @@ def chunk_gated_delta_rule_cutedsl(
         chunk_indices: Chunk index metadata with shape `[NT, 2]`.
         chunk_offsets: Cumulative chunk offsets with shape `[N + 1]`.
         core_attn_out: Optional output buffer with shape `[T, Hv, V]`.
+        checkpoint_state: Optional contiguous `[N, Hv, V, K]` buffer in the
+            dtype of `initial_state`; row `n` receives sequence `n`'s state
+            after `checkpoint_offsets[n]` tokens, as with the Triton/FLA
+            `chunk_gated_delta_rule`.
+        checkpoint_offsets: Optional `[N]` int32 token offset into each
+            sequence. Only offsets on a chunk (64-token) boundary strictly
+            inside the sequence are stored; others leave their row untouched.
 
     Returns:
         A tuple `(output, final_state)` where `output` has shape
@@ -221,6 +230,8 @@ def chunk_gated_delta_rule_cutedsl(
         final_state,
         cu_seqlens,
         chunk_offsets,
+        checkpoint_state=checkpoint_state,
+        checkpoint_offsets=checkpoint_offsets,
     )
 
     output = core_attn_out if core_attn_out is not None else torch.empty_like(v)

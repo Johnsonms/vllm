@@ -28,6 +28,11 @@ class Sm100ChunkHKernel:
         H_scaled = H * exp(g_last)
         V_scaled = V_new * exp(g_last - g)
         H_new = H_scaled + V_scaled.T @ K
+
+    With `has_checkpoint`, sequence `n` also stores its state after
+    `ckpt_offsets[n]` tokens into `ckpt_state[n]`, in the state dtype and from
+    the FP32 accumulator (unlike the BF16 `h`). Only offsets on a chunk boundary
+    strictly inside the sequence are stored, as in the Triton/FLA kernel.
     """
 
     def __init__(
@@ -39,6 +44,7 @@ class Sm100ChunkHKernel:
         h_dtype: cutlass.Numeric = Float32,
         BT: int = 64,
         num_stages: int = 2,
+        has_checkpoint: bool = False,
     ) -> None:
         assert Hv % H == 0
         assert K_dim == V_dim == 128
@@ -50,6 +56,7 @@ class Sm100ChunkHKernel:
         self.h_dtype = h_dtype
         self.BT = BT
         self.num_stages = num_stages
+        self.has_checkpoint = has_checkpoint
         self.num_warps = 10
 
     @cute.jit
@@ -103,6 +110,8 @@ class Sm100ChunkHKernel:
         ht: cute.Tensor,
         cu_seqlens: cute.Tensor,
         chunk_offsets: cute.Tensor,
+        ckpt_state: cute.Tensor,
+        ckpt_offsets: cute.Tensor,
         stream: CUstream,
     ):
         tma_g2s = cpasync.CopyBulkTensorTileG2SOp()
@@ -129,6 +138,8 @@ class Sm100ChunkHKernel:
             g_cu,
             cu_seqlens,
             chunk_offsets,
+            ckpt_state,
+            ckpt_offsets,
         ).launch(grid=grid, block=block, min_blocks_per_mp=1, stream=stream)
 
     @cute.kernel
@@ -144,6 +155,8 @@ class Sm100ChunkHKernel:
         g_cu: cute.Tensor,
         cu_seqlens: cute.Tensor,
         chunk_offsets: cute.Tensor,
+        ckpt_state: cute.Tensor,
+        ckpt_offsets: cute.Tensor,
     ):
         tid, _, _ = cute.arch.thread_idx()
         head_id, seq_id, _ = cute.arch.block_idx()
@@ -364,6 +377,18 @@ class Sm100ChunkHKernel:
 
             op = cute.nvgpu.CopyUniversalOp()
             cp_16B = cute.make_copy_atom(op, Float32, num_bits_per_copy=128)
+            cp_16B_bf16 = cute.make_copy_atom(op, BFloat16, num_bits_per_copy=128)
+
+            # The state after ckpt_offsets[seq_id] tokens enters chunk
+            # ckpt_offsets[seq_id] // BT; -1 stores none.
+            ckpt_chunk = Int32(-1)
+            if cutlass.const_expr(self.has_checkpoint):
+                ckpt_offset = ckpt_offsets[seq_id]
+                # Nested: each condition is a dynamic value.
+                if ckpt_offset > 0:  # noqa: SIM102
+                    if ckpt_offset < seqlen:  # noqa: SIM102
+                        if ckpt_offset % BT == 0:
+                            ckpt_chunk = ckpt_offset // BT
 
             ##### chunk_id = 0 #####
             if True:
@@ -480,6 +505,26 @@ class Sm100ChunkHKernel:
                 _tcgen05.wait_st()
                 _tcgen05.fence_before_thread_sync()
                 cute.arch.mbarrier_arrive(wh_in_mbar + stage_id)
+
+                # store the checkpoint from the unscaled FP32 H, before the
+                # 2nd MMA input overwrites it below.
+                if cutlass.const_expr(self.has_checkpoint):  # noqa: SIM102
+                    if chunk_id == ckpt_chunk:
+                        gC = ckpt_state[seq_id, head_id, tid_, None]
+                        for i in cutlass.range_constexpr(K_dim // 32):
+                            c_f32 = cute.make_rmem_tensor(32, Float32)
+                            c_f32.store(
+                                _tcgen05.ld(
+                                    warp_id_ * 32, vk_tmem + i * 32, "32x32b", 32
+                                )
+                            )
+                            c_dst = cute.local_tile(gC, (32,), (i,))
+                            if cutlass.const_expr(is_f32):
+                                cute.copy(cp_16B, c_f32, c_dst)
+                            else:
+                                c_bf16 = cute.make_rmem_tensor(32, BFloat16)
+                                c_bf16.store(c_f32.load().to(BFloat16))
+                                cute.copy(cp_16B_bf16, c_bf16, c_dst)
 
                 # scale H for 2nd MMA
                 for i in cutlass.range_constexpr(K_dim // 32):
@@ -670,6 +715,7 @@ class Sm100ChunkHKernel:
         h_dtype: cutlass.Numeric = Float32,
         BT: int = 64,
         num_stages: int = 2,
+        has_checkpoint: bool = False,
     ):
         total_t = cute.sym_int()
         pad_t = cute.sym_int()
@@ -693,8 +739,14 @@ class Sm100ChunkHKernel:
         )
         cu_seqlens = make_fake_tensor(Int32, (cu_entries,), divisibility=1)
         chunk_offsets = make_fake_tensor(Int32, (cu_entries,), divisibility=1)
+        ckpt_state = make_fake_tensor(
+            h_dtype, (cute.sym_int(), Hv, V_dim, K_dim), divisibility=16
+        )
+        ckpt_offsets = make_fake_tensor(Int32, (cute.sym_int(),), divisibility=1)
 
-        kernel = Sm100ChunkHKernel(H, Hv, K_dim, V_dim, h_dtype, BT, num_stages)
+        kernel = Sm100ChunkHKernel(
+            H, Hv, K_dim, V_dim, h_dtype, BT, num_stages, has_checkpoint
+        )
         stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
         return cute.compile(
             kernel,
@@ -708,6 +760,8 @@ class Sm100ChunkHKernel:
             ht,
             cu_seqlens,
             chunk_offsets,
+            ckpt_state,
+            ckpt_offsets,
             stream,
             options="--enable-tvm-ffi",
         )
@@ -726,15 +780,33 @@ def h_cutedsl(
     chunk_offsets: torch.Tensor,
     BT: int = 64,
     num_stages: int = 2,
+    checkpoint_state: torch.Tensor | None = None,
+    checkpoint_offsets: torch.Tensor | None = None,
 ) -> None:
-    """Compute H/V_new with the same argument order as the CUDA wrapper."""
+    """Compute H/V_new with the same argument order as the CUDA wrapper.
+
+    `checkpoint_state` (`[N, Hv, V, K]`, dtype of `h0`) and
+    `checkpoint_offsets` (`[N]` int32) optionally store each sequence's state
+    after `checkpoint_offsets[n]` tokens, as in the Triton/FLA kernel.
+    """
     _, H, K_dim = K.shape
     _, Hv, V_dim = V.shape
     h_dtype = {
         torch.bfloat16: BFloat16,
         torch.float32: Float32,
     }[h0.dtype]
-    Sm100ChunkHKernel.compile(H, Hv, K_dim, V_dim, h_dtype, BT, num_stages)(
+    has_checkpoint = checkpoint_offsets is not None
+    if has_checkpoint:
+        assert checkpoint_state is not None
+        assert checkpoint_state.dtype == h0.dtype
+        assert checkpoint_state.shape[0] >= h0.shape[0]
+        assert checkpoint_offsets.shape[0] >= h0.shape[0]
+    else:
+        # Unread placeholders for the checkpoint arguments.
+        checkpoint_state, checkpoint_offsets = ht, cu_seqlens
+    Sm100ChunkHKernel.compile(
+        H, Hv, K_dim, V_dim, h_dtype, BT, num_stages, has_checkpoint
+    )(
         K,
         V,
         W,
@@ -745,6 +817,8 @@ def h_cutedsl(
         ht,
         cu_seqlens,
         chunk_offsets,
+        checkpoint_state,
+        checkpoint_offsets,
     )
 
 
