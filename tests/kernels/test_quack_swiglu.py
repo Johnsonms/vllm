@@ -253,3 +253,75 @@ def test_sm100_table_numerics(M):
     w = torch.randn(28672, 4096, device="cuda", dtype=torch.bfloat16) * 0.02
     out = torch.ops.vllm.quack_gemm_swiglu(x, w)
     assert _rel(out, _ref_fp32(x, w)) < 1e-2
+
+
+# GeGLU (GELU tanh approximation and mul): the Gemma 2/3/4 MLP, served by
+# torch.ops.vllm.quack_gemm_geglu with QuACK's "geglu" activation.
+def _ref_geglu_fp32(x, w):
+    inter = w.shape[0] // 2
+    h = x.float() @ w.float().t()
+    return torch.nn.functional.gelu(h[:, :inter], approximate="tanh") * h[:, inter:]
+
+
+def _unfused_geglu(x, w):
+    out = torch.empty(x.shape[0], w.shape[0] // 2, device=x.device, dtype=x.dtype)
+    torch.ops._C.gelu_tanh_and_mul(out, torch.nn.functional.linear(x, w))
+    return out
+
+
+# Gemma-3-12B (I = 15360, K = 3840) and Gemma-3-27B (I = 21504, K = 5376)
+# gate_up shapes, besides the small test shape.
+GEGLU_SHAPES = [(1024, 3072), (3840, 15360), (5376, 21504)]
+
+
+@pytest.mark.parametrize("hidden,inter", GEGLU_SHAPES)
+@pytest.mark.parametrize("M", [1, 7, 16, 129, 385, 777, 2048])
+def test_geglu_numerics_vs_fp32(hidden, inter, M):
+    torch.manual_seed(0)
+    x = torch.randn(M, hidden, device="cuda", dtype=torch.bfloat16)
+    w = torch.randn(2 * inter, hidden, device="cuda", dtype=torch.bfloat16) * 0.02
+    out = torch.ops.vllm.quack_gemm_geglu(x, w)
+    ref = _ref_geglu_fp32(x, w)
+    assert out.shape == (M, inter) and out.dtype == x.dtype
+    assert _rel(out, ref) <= 1.1 * _rel(_unfused_geglu(x, w), ref) + 1e-4
+    # The GeGLU epilogue, not SiLU. (Tanh vs exact GELU differ by ~2e-4
+    # relative here, below BF16 output rounding, so they are not told apart;
+    # QuACK documents geglu as the tanh approximation.)
+    assert _rel(out, ref) < 0.1 * _rel(torch.ops.vllm.quack_gemm_swiglu(x, w), ref)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_geglu_fp16_and_bf16(dtype):
+    torch.manual_seed(0)
+    x = torch.randn(300, 1024, device="cuda", dtype=dtype)
+    w = torch.randn(2 * 3072, 1024, device="cuda", dtype=dtype) * 0.02
+    out = torch.ops.vllm.quack_gemm_geglu(x, w)
+    assert out.dtype == dtype
+    assert _rel(out, _ref_geglu_fp32(x, w)) < 1e-2
+
+
+@pytest.mark.parametrize("M", [16, 300, 2048])
+def test_geglu_cuda_graph_capture(M):
+    x = torch.randn(M, 1024, device="cuda", dtype=torch.bfloat16)
+    w = torch.randn(2 * 3072, 1024, device="cuda", dtype=torch.bfloat16) * 0.02
+    eager = torch.ops.vllm.quack_gemm_geglu(x, w)  # compiles outside capture
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        out = torch.ops.vllm.quack_gemm_geglu(x, w)
+    g.replay()
+    torch.accelerator.synchronize()
+    torch.testing.assert_close(out, eager, atol=0, rtol=0)
+
+
+def test_geglu_falls_back_to_gelu_tanh_and_mul(monkeypatch):
+    import sys
+
+    import vllm.model_executor.layers.quack_swiglu as mod
+
+    monkeypatch.setattr(mod, "quack_swiglu_available", lambda: False)
+    monkeypatch.setitem(sys.modules, "quack.gemm_interface", None)
+    torch.manual_seed(0)
+    x = torch.randn(64, 1024, device="cuda", dtype=torch.bfloat16)
+    w = torch.randn(2 * 3072, 1024, device="cuda", dtype=torch.bfloat16) * 0.02
+    out = torch.ops.vllm.quack_gemm_geglu(x, w)
+    torch.testing.assert_close(out, _unfused_geglu(x, w), atol=0, rtol=0)

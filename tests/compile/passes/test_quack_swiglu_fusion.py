@@ -14,7 +14,7 @@ from vllm.config import (
     set_current_vllm_config,
 )
 from vllm.config.utils import Range
-from vllm.model_executor.layers.activation import SiluAndMul
+from vllm.model_executor.layers.activation import GeluAndMul, SiluAndMul
 from vllm.model_executor.layers.quack_swiglu import quack_swiglu_available
 
 # The config tests below run everywhere; tests that build the pass or run the
@@ -130,6 +130,27 @@ class FlattenedHalvesMul(FlattenedLinearSiluMul):
         return out.view(-1, d).view(*x.shape[:-1], -1)
 
 
+class LinearGeluTanhMul(LinearSiluMul):
+    """Gemma 2/3/4 MLP: GELU (tanh approximation) and mul."""
+
+    def __init__(self, hidden: int, inter: int, dtype: torch.dtype):
+        super().__init__(hidden, inter, dtype)
+        self.act = GeluAndMul(approximate="tanh")
+
+
+class SkinnyGeluTanhMul(LinearGeluTanhMul):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.act(torch.ops.vllm.cuda_skinny_unquantized_gemm(x, self.w))
+
+
+class LinearGeluExactMul(LinearSiluMul):
+    """Exact GELU: QuACK's geglu is the tanh approximation, so no fusion."""
+
+    def __init__(self, hidden: int, inter: int, dtype: torch.dtype):
+        super().__init__(hidden, inter, dtype)
+        self.act = GeluAndMul(approximate="none")
+
+
 @pytest.fixture
 def restore_torch_defaults():
     device, dtype = torch.get_default_device(), torch.get_default_dtype()
@@ -179,6 +200,67 @@ def test_quack_swiglu_fusion(
         # The fused op rounds once after SiLU in FP32; the reference rounds the
         # GEMM output to BF16 first. Differences are within a few BF16 ulps.
         torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
+
+
+def _compile_2d(model_cls, num_tokens, custom_ops, dtype=torch.bfloat16):
+    import vllm.model_executor.layers.utils  # noqa: F401  (registers the skinny op)
+    from vllm.compilation.passes.fusion.quack_swiglu_fusion import (
+        QuackSwigluFusionPass,
+    )
+
+    torch.set_default_device("cuda")
+    torch.set_default_dtype(dtype)
+    hidden, inter = 1024, 3072
+    config = VllmConfig(
+        compilation_config=CompilationConfig(
+            mode=CompilationMode.VLLM_COMPILE,
+            custom_ops=["none", *custom_ops],
+            backend="eager",
+            pass_config=PassConfig(fuse_gemm_swiglu_quack=True, eliminate_noops=True),
+        ),
+    )
+    with set_current_vllm_config(config):
+        fusion = QuackSwigluFusionPass(config)
+        backend = TestBackend(
+            NoOpEliminationPass(config), fusion, PostCleanupPass(config)
+        )
+        model = model_cls(hidden, inter, dtype)
+        x = torch.randn(num_tokens, hidden)
+        torch._dynamo.mark_dynamic(x, 0)
+        ref = model(x)
+        out = torch.compile(model, backend=backend)(x)
+    return fusion, backend, out, ref
+
+
+@requires_quack
+@pytest.mark.parametrize("num_tokens", [16, 64, 300])
+@pytest.mark.parametrize("enable_gelu_mul_custom_op", [True, False])
+@pytest.mark.parametrize("model_cls", [LinearGeluTanhMul, SkinnyGeluTanhMul])
+def test_quack_geglu_fusion(
+    num_tokens, enable_gelu_mul_custom_op, model_cls, restore_torch_defaults
+):
+    """GELU(tanh)-and-mul fuses into quack_gemm_geglu."""
+    custom_ops = ["+gelu_and_mul"] if enable_gelu_mul_custom_op else []
+    fusion, backend, out, ref = _compile_2d(model_cls, num_tokens, custom_ops)
+    assert fusion.matched_count == 1
+    backend.check_after_ops([torch.ops.vllm.quack_gemm_geglu.default])
+    torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
+
+
+@requires_quack
+@pytest.mark.parametrize("enable_gelu_mul_custom_op", [True, False])
+def test_no_fusion_for_exact_gelu(enable_gelu_mul_custom_op, restore_torch_defaults):
+    """Exact GELU must not be mapped to QuACK's tanh-approximate geglu."""
+    custom_ops = ["+gelu_and_mul"] if enable_gelu_mul_custom_op else []
+    fusion, backend, out, ref = _compile_2d(LinearGeluExactMul, 64, custom_ops)
+    assert fusion.matched_count == 0
+    graph = backend.graph_post_pass
+    for op in (
+        torch.ops.vllm.quack_gemm_geglu.default,
+        torch.ops.vllm.quack_gemm_swiglu.default,
+    ):
+        assert not any(n.target == op for n in graph.nodes)
+    torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
 
 
 def _compile_with_fusion(model_cls, x_shape, enable_silu_mul_custom_op, dtype):
@@ -458,6 +540,7 @@ def test_op_registered_without_the_pass():
 
     code = (
         "import torch, vllm.model_executor.layers.linear; "
-        "assert hasattr(torch.ops.vllm, 'quack_gemm_swiglu')"
+        "assert hasattr(torch.ops.vllm, 'quack_gemm_swiglu'); "
+        "assert hasattr(torch.ops.vllm, 'quack_gemm_geglu')"
     )
     subprocess.run([sys.executable, "-c", code], check=True)

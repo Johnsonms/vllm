@@ -1,16 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Fused gate_up GEMM + SiLU-and-mul on QuACK's gated GEMM.
+"""Fused gate_up GEMM + SiLU-and-mul (or GELU-tanh-and-mul) on QuACK's gated
+GEMM.
 
 `quack_gemm_swiglu(x, w)` computes `silu(x @ w[:I].T) * (x @ w[I:].T)` for
 an unquantized gate_up weight `w` of shape `(2 * I, K)` laid out as
 `[gate; up]`, which is what `MergedColumnParallelLinear` stores.
+`quack_gemm_geglu(x, w)` computes `gelu_tanh(x @ w[:I].T) * (x @ w[I:].T)`,
+the MLP of Gemma 2/3/4 (`GeluAndMul(approximate="tanh")`), with QuACK's
+`geglu` activation, which uses the tanh approximation of GELU. Exact GELU is
+never mapped to it. Both ops share the config tables below: the activation
+only changes the epilogue, not the GEMM main loop.
 
 Contract:
-- Numerics: QuACK applies SiLU to the FP32 accumulator and rounds once to the
-  output dtype. The unfused path rounds the GEMM output to BF16 before SiLU, so
-  the two are not bit-identical. The fused result is closer to an FP32
-  reference.
+- Numerics: QuACK applies the activation to the FP32 accumulator and rounds
+  once to the output dtype. The unfused path rounds the GEMM output to BF16
+  before the activation, so the two are not bit-identical. The fused result
+  is closer to an FP32 reference.
 - Small M: QuACK's gated GEMM has no split-K, so it cannot match vLLM's
   decode GEMMs (below ~16 rows on SM100, ~128 on SM90). The compile pass only
   uses this op on compile ranges whose smallest batch is
@@ -355,7 +361,14 @@ def _shape_ok(x: torch.Tensor, w: torch.Tensor) -> bool:
     )
 
 
-def _quack_gemm_swiglu_impl(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+def _unfused_act_and_mul(activation: str, out: torch.Tensor, gate_up: torch.Tensor):
+    if activation == "swiglu":
+        torch.ops._C.silu_and_mul(out, gate_up)
+    else:
+        torch.ops._C.gelu_tanh_and_mul(out, gate_up)
+
+
+def _quack_gemm_act(x: torch.Tensor, w: torch.Tensor, activation: str) -> torch.Tensor:
     M = x.shape[0]
     out = torch.empty((M, w.shape[0] // 2), dtype=x.dtype, device=x.device)
     if M == 0:
@@ -363,7 +376,7 @@ def _quack_gemm_swiglu_impl(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     # Also checked here, not only when the pass is built: a graph loaded from
     # the compile cache can reach this op after QuACK has been removed.
     if not (quack_swiglu_available() and _shape_ok(x, w)):
-        torch.ops._C.silu_and_mul(out, torch.nn.functional.linear(x, w))
+        _unfused_act_and_mul(activation, out, torch.nn.functional.linear(x, w))
         return out
     from quack.gemm_interface import gemm_act
 
@@ -373,7 +386,7 @@ def _quack_gemm_swiglu_impl(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     gemm_act(
         x,
         w.t(),
-        activation="swiglu",
+        activation=activation,
         postact_out=out,
         store_preact=False,
         concat_layout=("B",),
@@ -384,6 +397,15 @@ def _quack_gemm_swiglu_impl(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def _quack_gemm_swiglu_impl(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    return _quack_gemm_act(x, w, "swiglu")
+
+
+def _quack_gemm_geglu_impl(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    # QuACK's "geglu" is gelu(approximate="tanh")(gate) * up.
+    return _quack_gemm_act(x, w, "geglu")
+
+
 def _quack_gemm_swiglu_fake(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     return torch.empty((x.shape[0], w.shape[0] // 2), dtype=x.dtype, device=x.device)
 
@@ -391,5 +413,11 @@ def _quack_gemm_swiglu_fake(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
 direct_register_custom_op(
     op_name="quack_gemm_swiglu",
     op_func=_quack_gemm_swiglu_impl,
+    fake_impl=_quack_gemm_swiglu_fake,
+)
+
+direct_register_custom_op(
+    op_name="quack_gemm_geglu",
+    op_func=_quack_gemm_geglu_impl,
     fake_impl=_quack_gemm_swiglu_fake,
 )

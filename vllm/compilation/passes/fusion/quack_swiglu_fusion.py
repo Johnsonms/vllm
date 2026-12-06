@@ -1,19 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Fuse an unquantized gate_up GEMM with SiLU-and-mul into one QuACK gated
-GEMM (`torch.ops.vllm.quack_gemm_swiglu`).
+GEMM (`torch.ops.vllm.quack_gemm_swiglu`), and with GELU(tanh)-and-mul, the
+MLP activation of Gemma 2/3/4, into `torch.ops.vllm.quack_gemm_geglu`.
 
-Matches `gemm(x, W) -> silu_and_mul`, where the GEMM is either
-`linear` or vLLM's skinny-GEMM op (used for BF16 weights that have a skinny
-plan), and SiluAndMul is in either its custom-op or native form. Quantized
-linears lower to other ops and do not match.
+Matches `gemm(x, W) -> silu_and_mul` and `gemm(x, W) -> gelu_tanh_and_mul`,
+where the GEMM is either `linear` or vLLM's skinny-GEMM op (used for BF16
+weights that have a skinny plan), and the activation is in either its
+custom-op or native form. Only the tanh approximation of GELU is fused (that
+is what QuACK's `geglu` computes); exact-GELU GeluAndMul does not match.
+Quantized linears lower to other ops and do not match.
 
 Models served by the Transformers modeling backend keep leading batch
 dimensions on the hidden states: each linear flattens its input and restores
 the shape of its output, so a reshape `(M, 2I) -> (..., M, 2I)` sits between
 the GEMM and SiLU-and-mul. The pass first moves that reshape below
 SiLU-and-mul (`sink_unflatten_below_silu_and_mul`), which leaves the 2-D form
-matched above.
+matched above. That rewrite only handles SiLU-and-mul, so GELU(tanh)-and-mul
+is fused on vLLM's own model implementations (2-D hidden states) only.
 
 The pass only runs on compile ranges whose smallest batch is at least
 `PassConfig.quack_swiglu_min_tokens`: QuACK's gated GEMM has no split-K, so
@@ -38,7 +42,7 @@ from ..vllm_inductor_pass import (
     VllmPatternMatcherPass,
     VllmPatternReplacement,
 )
-from .matcher_utils import MatcherSiluAndMul
+from .matcher_utils import MatcherGeluTanhAndMul, MatcherSiluAndMul
 
 logger = init_logger(__name__)
 
@@ -52,10 +56,14 @@ def _skinny(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
 
 
 class LinearSiluMulPattern(VllmPatternReplacement):
+    """`gemm(x, w) -> silu_and_mul` -> `quack_gemm_swiglu(x, w)`."""
+
+    matcher_cls: type = MatcherSiluAndMul
+
     def __init__(self, dtype: torch.dtype, gemm=_linear) -> None:
         self.dtype = dtype
         self.gemm = gemm
-        self.silu_and_mul_matcher = MatcherSiluAndMul()
+        self.act_and_mul_matcher = self.matcher_cls()
 
     def get_inputs(self) -> list[torch.Tensor]:
         return [
@@ -63,19 +71,33 @@ class LinearSiluMulPattern(VllmPatternReplacement):
             self.empty(64, 16, dtype=self.dtype),
         ]
 
+    @staticmethod
+    def fused(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        return torch.ops.vllm.quack_gemm_swiglu(x, w)
+
     @property
     def pattern(self):
         def _pattern(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
-            return self.silu_and_mul_matcher(self.gemm(x, w))
+            return self.act_and_mul_matcher(self.gemm(x, w))
 
         return _pattern
 
     @property
     def replacement(self):
         def _replacement(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
-            return torch.ops.vllm.quack_gemm_swiglu(x, w)
+            return self.fused(x, w)
 
         return _replacement
+
+
+class LinearGeluTanhMulPattern(LinearSiluMulPattern):
+    """`gemm(x, w) -> gelu_tanh_and_mul` -> `quack_gemm_geglu(x, w)`."""
+
+    matcher_cls = MatcherGeluTanhAndMul
+
+    @staticmethod
+    def fused(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        return torch.ops.vllm.quack_gemm_geglu(x, w)
 
 
 _RESHAPE = torch.ops.aten.reshape.default
@@ -313,11 +335,12 @@ def sink_unflatten_below_silu_and_mul(
 
 
 class QuackSwigluFusionPass(VllmFusionPatternMatcherPass):
-    """Replace linear + SiLU-and-mul with QuACK's fused gated GEMM."""
+    """Replace linear + SiLU-and-mul (or GELU(tanh)-and-mul) with QuACK's
+    fused gated GEMM."""
 
     def __init__(self, config: VllmConfig) -> None:
         super().__init__(config, "quack_swiglu_fusion_pass")
-        # Registers torch.ops.vllm.quack_gemm_swiglu.
+        # Registers torch.ops.vllm.quack_gemm_swiglu and quack_gemm_geglu.
         # Registers torch.ops.vllm.cuda_skinny_unquantized_gemm.
         from vllm.model_executor.layers import (
             quack_swiglu,  # noqa: F401
@@ -325,10 +348,11 @@ class QuackSwigluFusionPass(VllmFusionPatternMatcherPass):
         )
 
         self.min_tokens = quack_swiglu.resolved_min_tokens(config)
-        for dtype in (torch.bfloat16, torch.float16):
-            self.register(LinearSiluMulPattern(dtype))
-        # The skinny-GEMM op only takes BF16 weights.
-        self.register(LinearSiluMulPattern(torch.bfloat16, _skinny))
+        for pattern_cls in (LinearSiluMulPattern, LinearGeluTanhMulPattern):
+            for dtype in (torch.bfloat16, torch.float16):
+                self.register(pattern_cls(dtype))
+            # The skinny-GEMM op only takes BF16 weights.
+            self.register(pattern_cls(torch.bfloat16, _skinny))
         self.dump_patterns(config, self.pm_pass)
 
     @VllmInductorPass.time_and_log
