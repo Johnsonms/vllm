@@ -739,6 +739,63 @@ def test_sm90_global_hd512_warmup_includes_image_keys(monkeypatch):
 
 
 @pytest.mark.parametrize(
+    "head_size,expected",
+    [
+        # (q_stage, static persistent, num_splits). Split KV never runs statically
+        # persistent; dispatch labels a split key with two Q stages persistent
+        # (one key per Q stage), as for the causal keys.
+        (
+            128,
+            {(1, True, 0), (2, True, 0), (2, False, 0), (1, False, 32), (2, True, 32)},
+        ),
+        # Two Q stages exceed TMEM at head_dim 256.
+        (256, {(1, True, 0), (1, False, 0), (1, False, 32)}),
+    ],
+)
+def test_sm10x_mm_prefix_warmup_covers_q_stages(monkeypatch, head_size, expected):
+    """SM10x image batches past one Q tile take two Q stages below head_dim 256,
+    keep static persistence only while they fit the Q stages, and never with
+    split KV: warm exactly the combinations FA4 can select."""
+    from types import SimpleNamespace
+
+    from vllm.platforms.interface import DeviceCapability
+    from vllm.v1.attention.backends.flash_attn import _FA4_DENSE_ATTENTION_KERNEL
+    from vllm.v1.kv_cache_interface import AttentionSpec, get_kv_quant_mode
+
+    monkeypatch.setattr(
+        current_platform,
+        "get_device_capability",
+        lambda device_id=0: DeviceCapability(10, 0),
+    )
+    vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        attention_config=SimpleNamespace(flash_attn_max_num_splits_for_cuda_graph=32),
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=SimpleNamespace(has_full_cudagraphs=lambda: True)
+        ),
+        model_config=SimpleNamespace(
+            dtype=torch.bfloat16,
+            hf_text_config=SimpleNamespace(attn_logit_softcapping=None),
+        ),
+    )
+    spec = AttentionSpec(
+        block_size=64,
+        num_kv_heads=8,
+        head_size=head_size,
+        dtype=torch.bfloat16,
+        kv_quant_mode=get_kv_quant_mode("auto"),
+    )
+    keys = _FA4_DENSE_ATTENTION_KERNEL._mm_prefix_warmup_keys(
+        vllm_config=vllm_config,
+        kv_cache_spec=spec,
+        num_qo_heads=16,
+        window_size=(1023, 0),
+    )
+    assert all(k.mask == "mm_prefix" for k in keys)
+    assert {(k.q_stage, k.is_static_persistent, k.num_splits) for k in keys} == expected
+
+
+@pytest.mark.parametrize(
     "query_len,seq_len,spans,expected,unclamped_expected",
     [
         (16, 32, [(20, 28)], True, True),
