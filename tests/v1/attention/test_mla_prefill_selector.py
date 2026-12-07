@@ -16,9 +16,12 @@ from vllm.platforms.interface import DeviceCapability, Platform
 from vllm.v1.attention.backends.mla.prefill.base import MLADimensions
 from vllm.v1.attention.backends.mla.prefill.registry import MLAPrefillBackendEnum
 from vllm.v1.attention.backends.mla.prefill.selector import (
+    MLA_SHORT_PREFILL_MAX_QUERY_LEN,
     MLAPrefillSelectorConfig,
     _auto_select_mla_prefill_backend,
     get_mla_prefill_backend,
+    get_mla_short_prefill_backend,
+    use_short_mla_prefill,
 )
 
 
@@ -378,6 +381,81 @@ class TestAutoSelectMLAPrefillBackend:
                 "No valid MLA prefill backend found"
             )
             _auto_select_mla_prefill_backend(selector_config)
+
+
+class TestShortMLAPrefillBackend:
+    """SM10x: short prefill batches use TRTLLM_RAGGED when FA4 is auto-selected."""
+
+    @pytest.mark.parametrize(
+        "max_query_len,max_context_len,expected",
+        [
+            (1, 0, True),
+            (512, 0, True),
+            (MLA_SHORT_PREFILL_MAX_QUERY_LEN, 0, True),
+            (MLA_SHORT_PREFILL_MAX_QUERY_LEN + 1, 0, False),
+            (4096, 0, False),
+            # Context chunks stay on FA4, even for short queries.
+            (128, 1, False),
+            (128, 8192, False),
+        ],
+    )
+    def test_use_short_mla_prefill(self, max_query_len, max_context_len, expected):
+        assert use_short_mla_prefill(max_query_len, max_context_len) is expected
+
+    def _select(
+        self,
+        main_backend: MLAPrefillBackendEnum = MLAPrefillBackendEnum.FLASH_ATTN,
+        capability: DeviceCapability | None = None,
+        mla_prefill_backend: MLAPrefillBackendEnum | None = None,
+        trtllm_invalid_reasons: list[str] | None = None,
+        batch_invariant: bool = False,
+    ):
+        try:
+            main_cls = main_backend.get_class()
+            trtllm_cls = MLAPrefillBackendEnum.TRTLLM_RAGGED.get_class()
+        except ImportError:
+            pytest.skip("MLA prefill backend not available")
+        if capability is None:
+            capability = DeviceCapability(10, 0)
+        vllm_config = _make_vllm_config(mla_prefill_backend=mla_prefill_backend)
+        with (
+            patch("vllm.platforms.current_platform") as mock_platform,
+            patch.object(
+                trtllm_cls,
+                "validate_configuration",
+                return_value=trtllm_invalid_reasons or [],
+            ),
+            patch("vllm.envs.VLLM_BATCH_INVARIANT", batch_invariant),
+        ):
+            mock_platform.is_cuda.return_value = True
+            mock_platform.get_device_capability.return_value = capability
+            mock_platform.is_device_capability_family.side_effect = lambda family: (
+                capability.to_int() // 10 * 10 == family
+            )
+            return get_mla_short_prefill_backend(vllm_config, main_cls)
+
+    @pytest.mark.parametrize("minor", [0, 3])
+    def test_sm10x_auto_fa4_uses_trtllm_for_short_batches(self, minor):
+        backend = self._select(capability=DeviceCapability(10, minor))
+        assert backend is not None
+        assert backend.get_name() == "TRTLLM_RAGGED"
+
+    def test_hopper_keeps_single_backend(self):
+        assert self._select(capability=DeviceCapability(9, 0)) is None
+
+    def test_explicit_prefill_backend_keeps_single_backend(self):
+        assert (
+            self._select(mla_prefill_backend=MLAPrefillBackendEnum.FLASH_ATTN) is None
+        )
+
+    def test_non_fa_main_backend_keeps_single_backend(self):
+        assert self._select(main_backend=MLAPrefillBackendEnum.TRTLLM_RAGGED) is None
+
+    def test_trtllm_invalid_keeps_single_backend(self):
+        assert self._select(trtllm_invalid_reasons=["dims not supported"]) is None
+
+    def test_batch_invariant_keeps_single_backend(self):
+        assert self._select(batch_invariant=True) is None
 
 
 class TestBackendValidation:
