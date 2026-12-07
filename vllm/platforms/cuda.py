@@ -117,16 +117,33 @@ def _get_backend_priorities(
                         AttentionBackendEnum.FLASHINFER_MLA_SPARSE,
                     ]
 
+            # Dense MLA decode: FA4 (FLASH_ATTN_MLA) beats FLASHINFER_MLA at
+            # <= 64 heads per rank on SM100 / SM103, but loses at 128 heads
+            # with small batches, so it leads only below that. It accepts
+            # FP16 / BF16 KV and no DCP; anything else falls through.
+            if num_heads is not None and num_heads <= 64:
+                dense_backends = [
+                    AttentionBackendEnum.FLASH_ATTN_MLA,
+                    AttentionBackendEnum.FLASHINFER_MLA,
+                    AttentionBackendEnum.TOKENSPEED_MLA,
+                    AttentionBackendEnum.CUTLASS_MLA,
+                    AttentionBackendEnum.FLASHMLA,
+                    AttentionBackendEnum.TRITON_MLA,
+                ]
+            else:
+                dense_backends = [
+                    AttentionBackendEnum.FLASHINFER_MLA,
+                    # R1 dims + FP8 KV only; rejected by supports_combination
+                    # otherwise. Behind FLASHINFER_MLA: wins past bs≈8,
+                    # regresses at bs≤2.
+                    AttentionBackendEnum.TOKENSPEED_MLA,
+                    AttentionBackendEnum.CUTLASS_MLA,
+                    AttentionBackendEnum.FLASH_ATTN_MLA,
+                    AttentionBackendEnum.FLASHMLA,
+                    AttentionBackendEnum.TRITON_MLA,
+                ]
             return [
-                AttentionBackendEnum.FLASHINFER_MLA,
-                # R1 dims + FP8 KV only; rejected by supports_combination
-                # otherwise. Behind FLASHINFER_MLA: wins past bs≈8, regresses
-                # at bs≤2.
-                AttentionBackendEnum.TOKENSPEED_MLA,
-                AttentionBackendEnum.CUTLASS_MLA,
-                AttentionBackendEnum.FLASH_ATTN_MLA,
-                AttentionBackendEnum.FLASHMLA,
-                AttentionBackendEnum.TRITON_MLA,
+                *dense_backends,
                 *sparse_backends,
             ]
         elif device_capability.major == 12:

@@ -1761,6 +1761,9 @@ def test_flash_attn_mla_eager_decode_batch_allocates_no_split_accumulator(
         block_size=block_size,
     )
     vllm_config.compilation_config.cudagraph_mode = cudagraph_mode
+    # Platform defaults differ (SM10x captures up to 8192 tokens); keep the
+    # batch beyond the captured sizes.
+    vllm_config.compilation_config.max_cudagraph_capture_size = 512
     device = torch.device(f"{DEVICE_TYPE}:0")
     dtype = torch.bfloat16
     kv_cache_spec = MLAAttentionSpec(
