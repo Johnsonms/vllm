@@ -239,7 +239,10 @@ hardware and configuration.
 > (SM100), the fallback order is TRT-LLM Ragged, FlashInfer, then
 > TokenSpeed MLA; for (qk_nope_head_dim=192, qk_rope_head_dim=64,
 > v_head_dim=256) TRT-LLM Ragged is tried before FlashAttention. On other
-> GPUs, only FlashAttention is considered.
+> GPUs, only FlashAttention is considered. When FlashAttention is selected
+> automatically on SM10x and TRT-LLM Ragged also supports the model, each
+> prefill batch with no cached context and new-token queries of at most
+> 1024 tokens runs on TRT-LLM Ragged instead.
 
 ### Decode Backends
 

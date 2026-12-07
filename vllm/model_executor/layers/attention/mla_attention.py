@@ -295,6 +295,10 @@ from vllm.v1.attention.backends.mla.prefill import (
     MLAPrefillBackend,
     get_mla_prefill_backend,
 )
+from vllm.v1.attention.backends.mla.prefill.selector import (
+    get_mla_short_prefill_backend,
+    use_short_mla_prefill,
+)
 from vllm.v1.attention.backends.mla.sparse_utils import SparseMLAPrefillRoute
 from vllm.v1.attention.backends.utils import (
     PAD_SLOT_ID,
@@ -701,6 +705,10 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         compilation_config.static_forward_context[prefix] = self
 
         self.prefill_backend: MLAPrefillBackend | None
+        # Optional backend for short prefill batches; see
+        # get_mla_short_prefill_backend.
+        self.short_prefill_backend: MLAPrefillBackend | None = None
+        model_prefill_backend_cls = prefill_backend_cls
         if self.impl.is_sparse and not (
             self.impl.supports_dense_mha_prefill and self.supports_dense_mha_prefill
         ):
@@ -735,6 +743,21 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     v_head_dim=self.v_head_dim,
                     vllm_config=vllm_config,
                 )
+                short_prefill_backend_cls = (
+                    get_mla_short_prefill_backend(vllm_config, prefill_backend_cls)
+                    if model_prefill_backend_cls is None and not self.impl.is_sparse
+                    else None
+                )
+                if short_prefill_backend_cls is not None:
+                    self.short_prefill_backend = short_prefill_backend_cls(
+                        num_heads=self.num_heads,
+                        scale=self.scale,
+                        kv_lora_rank=self.kv_lora_rank,
+                        qk_nope_head_dim=self.qk_nope_head_dim,
+                        qk_rope_head_dim=self.qk_rope_head_dim,
+                        v_head_dim=self.v_head_dim,
+                        vllm_config=vllm_config,
+                    )
 
         self.kv_cache = torch.tensor([])
 
@@ -1209,10 +1232,10 @@ class MLAAttention(nn.Module, AttentionLayerBase):
 
         mha_use_quant_output = (
             quant_key is not None
-            and self.prefill_backend is not None
-            and self.prefill_backend.supports_quant_output(quant_key)
             and attn_metadata is not None
             and attn_metadata.prefill is not None
+            and attn_metadata.prefill.prefill_backend is not None
+            and attn_metadata.prefill.prefill_backend.supports_quant_output(quant_key)
             and (
                 not self.impl.is_sparse
                 or attn_metadata.prefill.route  # type: ignore[attr-defined]
@@ -2789,6 +2812,10 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
         # prefill backends keep the prepared metadata on the backend object, so
         # each builder needs its own backend instance to avoid cross-ubatch races.
         self._prefill_backend = attention_layer.prefill_backend.clone()
+        short_prefill_backend = getattr(attention_layer, "short_prefill_backend", None)
+        self._short_prefill_backend: MLAPrefillBackend | None = (
+            short_prefill_backend.clone() if short_prefill_backend is not None else None
+        )
 
         supports_spec_decode = self.query_len_support != QueryLenSupport.SINGLE_ONLY
         self._init_reorder_batch_threshold(
@@ -2939,9 +2966,18 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
                 query_start_loc_cpu[reqs_start:] - query_start_loc_cpu[reqs_start]
             )
 
+            # Short prefill batches may use a different backend (SM10x only).
+            # The query lengths are already on the CPU, so this adds no sync.
+            prefill_backend = self._prefill_backend
+            if self._short_prefill_backend is not None and use_short_mla_prefill(
+                max_query_len=int(prefill_query_lens_cpu.max()),
+                max_context_len=int(context_lens_cpu.max()),
+            ):
+                prefill_backend = self._short_prefill_backend
+
             align_indptr = False
             if (
-                self._prefill_backend.get_name() == "TRTLLM_RAGGED"
+                prefill_backend.get_name() == "TRTLLM_RAGGED"
                 and self.vllm_config.attention_config.trtllm_ragged_backend
                 == "cute-dsl"
             ):
@@ -2969,11 +3005,11 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
                 chunked_context=chunked_context_metadata,
                 output_dtype=self.model_config.dtype,
                 q_data_type=self.q_data_type,
-                prefill_backend=self._prefill_backend,
+                prefill_backend=prefill_backend,
                 query_lens_cpu=prefill_query_lens_cpu,
             )
 
-            self._prefill_backend.prepare_metadata(prefill_metadata)
+            prefill_backend.prepare_metadata(prefill_metadata)
 
         decode_metadata = None
         if num_decodes > 0:

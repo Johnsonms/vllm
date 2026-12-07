@@ -43,6 +43,23 @@ class MLAPrefillSelectorConfig(NamedTuple):
         )
 
 
+def _make_selector_config(
+    vllm_config: "VllmConfig | None",
+) -> MLAPrefillSelectorConfig:
+    model_config = vllm_config.model_config if vllm_config is not None else None
+    if model_config is None:
+        return MLAPrefillSelectorConfig(dtype=torch.get_default_dtype())
+    hf_text_config = model_config.hf_text_config
+    return MLAPrefillSelectorConfig(
+        dtype=model_config.dtype,
+        mla_dimensions=MLADimensions(
+            qk_nope_head_dim=getattr(hf_text_config, "qk_nope_head_dim", 0),
+            qk_rope_head_dim=getattr(hf_text_config, "qk_rope_head_dim", 0),
+            v_head_dim=getattr(hf_text_config, "v_head_dim", 0),
+        ),
+    )
+
+
 def get_mla_prefill_backend(
     vllm_config: "VllmConfig | None",
 ) -> "type[MLAPrefillBackend]":
@@ -62,19 +79,7 @@ def get_mla_prefill_backend(
     """
     from vllm.platforms import current_platform
 
-    model_config = vllm_config.model_config if vllm_config is not None else None
-    if model_config is None:
-        selector_config = MLAPrefillSelectorConfig(dtype=torch.get_default_dtype())
-    else:
-        hf_text_config = model_config.hf_text_config
-        selector_config = MLAPrefillSelectorConfig(
-            dtype=model_config.dtype,
-            mla_dimensions=MLADimensions(
-                qk_nope_head_dim=getattr(hf_text_config, "qk_nope_head_dim", 0),
-                qk_rope_head_dim=getattr(hf_text_config, "qk_rope_head_dim", 0),
-                v_head_dim=getattr(hf_text_config, "v_head_dim", 0),
-            ),
-        )
+    selector_config = _make_selector_config(vllm_config)
 
     if current_platform.is_cpu():
         # CPUs have a single fixed MLA prefill backend, so explicit backend
@@ -130,3 +135,65 @@ def _auto_select_mla_prefill_backend(
     selected_backend = current_platform.get_mla_prefill_backend_cls(selector_config)
     logger.info_once("Using %s MLA prefill backend.", selected_backend.get_name())
     return selected_backend
+
+
+# On SM10x, TRTLLM_RAGGED beats FA4 on short prefill batches: its host launch
+# cost is ~4x lower and its kernel is as fast or faster up to 1K-token queries.
+# FA4 stays faster on context chunks (short queries against a long prefix) and
+# on small batches of 1.5K-4K-token queries, so those batches keep FA4.
+MLA_SHORT_PREFILL_MAX_QUERY_LEN = 1024
+
+
+def use_short_mla_prefill(max_query_len: int, max_context_len: int) -> bool:
+    """Whether a prefill batch should run on the short-prefill backend."""
+    return max_context_len <= 0 and max_query_len <= MLA_SHORT_PREFILL_MAX_QUERY_LEN
+
+
+def get_mla_short_prefill_backend(
+    vllm_config: "VllmConfig | None",
+    prefill_backend_cls: "type[MLAPrefillBackend]",
+) -> "type[MLAPrefillBackend] | None":
+    """Return the backend for short prefill batches, or None to keep one backend.
+
+    Only applies on SM10x when FLASH_ATTN (FA4) was auto-selected for prefill
+    and TRTLLM_RAGGED is valid for the model. An explicit
+    `mla_prefill_backend` and batch-invariant mode keep a single backend.
+    """
+    import vllm.envs as envs
+    from vllm.platforms import current_platform
+    from vllm.v1.attention.backends.mla.prefill.registry import (
+        MLAPrefillBackendEnum,
+    )
+
+    if vllm_config is None or envs.VLLM_BATCH_INVARIANT:
+        return None
+    if (
+        not current_platform.is_cuda()
+        or not current_platform.is_device_capability_family(100)
+    ):
+        return None
+    if vllm_config.attention_config.mla_prefill_backend is not None:
+        return None
+    if prefill_backend_cls.get_name() != MLAPrefillBackendEnum.FLASH_ATTN.name:
+        return None
+    if vllm_config.model_config is None:
+        return None
+
+    selector_config = _make_selector_config(vllm_config)
+    try:
+        short_cls = MLAPrefillBackendEnum.TRTLLM_RAGGED.get_class()
+        invalid_reasons = short_cls.validate_configuration(
+            current_platform.get_device_capability(), selector_config
+        )
+    except ImportError:
+        return None
+    if invalid_reasons:
+        return None
+    logger.info_once(
+        "Using %s MLA prefill for batches without context and with max query "
+        "length <= %d, %s otherwise.",
+        short_cls.get_name(),
+        MLA_SHORT_PREFILL_MAX_QUERY_LEN,
+        prefill_backend_cls.get_name(),
+    )
+    return short_cls
