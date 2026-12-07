@@ -192,6 +192,22 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
     ) -> list[CompileKey]:
         capability = current_platform.get_device_capability()
         major = capability.major if capability is not None else None
+        if mm_prefix and major in (10, 11):
+            # SM10x serves text batches through the causal keys below and image
+            # batches through the mm_prefix mask_mod: warm both.
+            causal_keys = self.get_warmup_keys(
+                vllm_config=vllm_config,
+                kv_cache_spec=kv_cache_spec,
+                num_qo_heads=num_qo_heads,
+                window_size=window_size,
+                doc_segments=doc_segments,
+            )
+            return causal_keys + self._mm_prefix_warmup_keys(
+                vllm_config=vllm_config,
+                kv_cache_spec=kv_cache_spec,
+                num_qo_heads=num_qo_heads,
+                window_size=window_size,
+            )
         if (
             vllm_config.parallel_config.decode_context_parallel_size != 1
             or vllm_config.model_config.rswa_window is not None
@@ -263,18 +279,12 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
             if doc_segments:
                 masks = WarmupChoices("causal", "noncausal", "dynamic")
         elif major == 9 and mm_prefix:
-            # Image batches compile the mm_prefix mask_mod unsplit and, under
-            # full graphs (at most max_cudagraph_capture_size tokens), split.
-            q_tiles = zip_inputs(dict(q_stage=1, is_static_persistent=True, variant=""))
-            max_splits = (
-                vllm_config.attention_config.flash_attn_max_num_splits_for_cuda_graph
+            return self._mm_prefix_warmup_keys(
+                vllm_config=vllm_config,
+                kv_cache_spec=kv_cache_spec,
+                num_qo_heads=num_qo_heads,
+                window_size=window_size,
             )
-            split_counts = (
-                WarmupChoices(0, max_splits)
-                if vllm_config.compilation_config.cudagraph_mode.has_full_cudagraphs()
-                else WarmupChoices(0)
-            )
-            masks = WarmupChoices("mm_prefix")
         else:
             return []
 
@@ -305,6 +315,54 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
             softcap=softcap,
             seqlen_k_capacity=seqlen_k_capacity,
             mask=masks,
+        )
+
+    def _mm_prefix_warmup_keys(
+        self,
+        *,
+        vllm_config: VllmConfig,
+        kv_cache_spec: AttentionSpec,
+        num_qo_heads: int,
+        window_size: tuple[int, int],
+    ) -> list[CompileKey]:
+        """Image batches compile the mm_prefix mask_mod unsplit and, under
+        full graphs (at most max_cudagraph_capture_size tokens), split."""
+        if (
+            vllm_config.parallel_config.decode_context_parallel_size != 1
+            or kv_cache_spec.kv_quant_mode != KVQuantMode.NONE
+            or kv_cache_spec.dtype not in FA4_DENSE_FLOAT_DTYPES
+            or kv_cache_spec.head_size_v not in (None, kv_cache_spec.head_size)
+        ):
+            return []
+        max_splits = (
+            vllm_config.attention_config.flash_attn_max_num_splits_for_cuda_graph
+        )
+        split_counts = (
+            WarmupChoices(0, max_splits)
+            if vllm_config.compilation_config.cudagraph_mode.has_full_cudagraphs()
+            else WarmupChoices(0)
+        )
+        return self._trace_dispatch(self.dispatch)(
+            zip_inputs(dict(q_stage=1, is_static_persistent=True, variant="")),
+            is_single_batch=WarmupChoices(False),
+            num_splits=split_counts,
+            use_batch_lookup=WarmupChoices(False),
+            dtype=vllm_config.model_config.dtype,
+            num_qo_heads=num_qo_heads,
+            num_kv_heads=kv_cache_spec.num_kv_heads,
+            head_dim=kv_cache_spec.head_size,
+            page_size=kv_cache_spec.block_size,
+            window_size=WarmupChoices(window_size),
+            softcap=float(
+                getattr(
+                    vllm_config.model_config.hf_text_config,
+                    "attn_logit_softcapping",
+                    0,
+                )
+                or 0
+            ),
+            seqlen_k_capacity=FA4_DENSE_MAX_SEQLEN_K,
+            mask=WarmupChoices("mm_prefix"),
         )
 
     def compile(self, compile_key: CompileKey) -> None:
