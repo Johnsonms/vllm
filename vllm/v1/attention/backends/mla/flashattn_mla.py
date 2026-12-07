@@ -52,7 +52,9 @@ class FlashAttnMLABackend(MLACommonBackend):
 
     @classmethod
     def supports_batch_invariance(cls) -> bool:
-        return True
+        # FA4 picks its MLA decode kernel (1-CTA, 2-CTA or kb64) from the
+        # batch size, so the reduction order changes with the batch.
+        return get_flash_attn_mla_version() != 4
 
     @staticmethod
     def get_builder_cls() -> type["FlashAttnMLAMetadataBuilder"]:
@@ -87,6 +89,9 @@ class FlashAttnMLABackend(MLACommonBackend):
     ) -> str | None:
         if not flash_attn_supports_mla():
             return "FlashAttention MLA not supported on this device"
+        if get_flash_attn_mla_version() == 4 and head_size != 576:
+            # FA4's absorbed MLA takes the 64 rope + 512 latent shape only.
+            return "FA4 MLA supports only head size 576 (512 latent + 64 rope)"
         return None
 
 
