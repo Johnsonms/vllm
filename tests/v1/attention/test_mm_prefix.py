@@ -646,9 +646,12 @@ def test_mm_prefix_kv_cache_path(head_size: int, batch_name: str):
         )
         assert impl.head_size == head_size == kv_cache_spec.head_size
 
-        # On SM90 the startup warmup must cover the kernel image batches run.
+        # On SM90 / SM10x the startup warmup must cover the kernel image
+        # batches run.
         warmed = None
-        if current_platform.is_device_capability(90):
+        if current_platform.is_device_capability(
+            90
+        ) or current_platform.is_device_capability_family(100):
             from vllm.vllm_flash_attn.cute.interface import _flash_attn_fwd
 
             _FA4_DENSE_ATTENTION_KERNEL.warmup(
