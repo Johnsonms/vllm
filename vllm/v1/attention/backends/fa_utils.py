@@ -273,7 +273,13 @@ def flash_attn_supports_sinks() -> bool:
     return get_flash_attn_version() in (3, 4)
 
 
-def flash_attn_supports_mla():
+def get_flash_attn_mla_version() -> int | None:
+    """FA version for dense absorbed MLA (FLASH_ATTN_MLA), or None if unsupported.
+
+    FA3 on SM90. FA4 (CuTe DSL) on SM100 / SM103: its absorbed-MLA kernels take
+    the 576 / 512 head dims (64 rope through q / k plus the 512 latent through
+    q_v / v) with a paged KV cache.
+    """
     from vllm.platforms import current_platform
 
     if current_platform.is_cuda():
@@ -282,18 +288,23 @@ def flash_attn_supports_mla():
                 is_fa_version_supported,
             )
 
-            return is_fa_version_supported(
-                3
-            ) and current_platform.is_device_capability_family(90)
-
-            # NOTE(Lucas): FA4 CuteDSL does NOT currently support MLA's non-standard
-            # head dimensions (576 for qk, 512 for v) due to TMEM capacity limits.
-
+            if current_platform.is_device_capability_family(
+                90
+            ) and is_fa_version_supported(3):
+                return 3
+            if current_platform.is_device_capability_family(
+                100
+            ) and is_fa_version_supported(4):
+                return 4
         except (ImportError, AssertionError):
             pass
     elif current_platform.is_xpu():
-        return True
-    return False
+        return 2
+    return None
+
+
+def flash_attn_supports_mla():
+    return get_flash_attn_mla_version() is not None
 
 
 def is_flash_attn_varlen_func_available() -> bool:
