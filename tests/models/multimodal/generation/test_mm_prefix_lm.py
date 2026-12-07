@@ -165,26 +165,46 @@ def test_mm_prefix_lm_e2e(
     )
 
 
+def _fa4_supported() -> bool:
+    from vllm.v1.attention.backends.fa_utils import is_fa_version_supported
+
+    return is_fa_version_supported(4)
+
+
 @pytest.mark.core_model
 @pytest.mark.skipif(
-    not current_platform.is_device_capability(90), reason="SM90 default"
+    not current_platform.is_device_capability(90) or not _fa4_supported(),
+    reason="SM90 default with FA4 installed",
 )
-@pytest.mark.parametrize("enforce_eager", [False, True])
-def test_gemma3_sm90_default_keeps_full_decode_graphs(enforce_eager: bool):
+@pytest.mark.parametrize("case", ["default", "eager", "spec_decode", "float32"])
+def test_gemma3_sm90_default_keeps_full_decode_graphs(case: str):
     """The SM90 image-mask composite cannot capture full graphs with Gemma-3's
     unclamped sliding window, so the default is FLASH_ATTN + FA4. Without
-    decode graphs the composite stays: FA4 launched eagerly is slower."""
+    decode graphs the composite stays: FA4 launched eagerly is slower. Spec
+    decode keeps it too (FLASH_ATTN caps mm-prefix models at single-token
+    decode graphs), and so does a dtype FA4 cannot serve."""
     from vllm.engine.arg_utils import EngineArgs
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
+    kwargs: dict[str, Any] = {}
+    if case == "eager":
+        kwargs["enforce_eager"] = True
+    elif case == "spec_decode":
+        kwargs["speculative_config"] = {
+            "method": "ngram",
+            "num_speculative_tokens": 2,
+            "prompt_lookup_max": 3,
+        }
+    elif case == "float32":
+        kwargs["dtype"] = "float32"
     config = EngineArgs(
         MODEL,
         max_model_len=4096,
-        enforce_eager=enforce_eager,
         limit_mm_per_prompt={"image": 1},
+        **kwargs,
     ).create_engine_config()
     attention_config = config.attention_config
-    if enforce_eager:
+    if case != "default":
         assert attention_config.backend is None
         assert attention_config.flash_attn_version is None
     else:
