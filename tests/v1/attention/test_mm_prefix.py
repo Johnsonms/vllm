@@ -496,6 +496,23 @@ def test_decode_only_batch_reports_no_ranges():
 
 
 @requires_fa4
+def test_full_graphs_limited_to_single_token_decode_with_image_masks():
+    """Graphs are captured without image masks. A single query token never
+    needs one, but a uniform multi-token batch (spec decode) can."""
+    from vllm.v1.attention.backend import AttentionCGSupport
+
+    vllm_config = create_vllm_config(
+        model_name=MODEL, max_model_len=1024, block_size=BLOCK_SIZE
+    )
+    spec = create_standard_kv_cache_spec(vllm_config)
+    support = FlashAttentionMetadataBuilder.get_cudagraph_support
+    assert support(vllm_config, spec) == AttentionCGSupport.ALWAYS
+    assert support(_enable_mm_prefix(vllm_config), spec) == (
+        AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
+    )
+
+
+@requires_fa4
 @pytest.mark.parametrize(
     "head_size",
     [
