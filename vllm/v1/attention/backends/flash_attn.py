@@ -326,7 +326,10 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
         window_size: tuple[int, int],
     ) -> list[CompileKey]:
         """Image batches compile the mm_prefix mask_mod unsplit and, under
-        full graphs (at most max_cudagraph_capture_size tokens), split."""
+        full graphs (at most max_cudagraph_capture_size tokens), split. On
+        SM10x, as for the causal keys, FA4 takes two Q stages once the packed
+        query exceeds one tile (below head_dim 256) and drops static
+        persistence past the Q stages: warm each combination."""
         if (
             vllm_config.parallel_config.decode_context_parallel_size != 1
             or kv_cache_spec.kv_quant_mode != KVQuantMode.NONE
@@ -342,8 +345,20 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
             if vllm_config.compilation_config.cudagraph_mode.has_full_cudagraphs()
             else WarmupChoices(0)
         )
+        capability = current_platform.get_device_capability()
+        rows: list[dict[str, Any]] = [dict(q_stage=1, is_static_persistent=True)]
+        if capability is not None and capability.major in (10, 11):
+            # FA4 keeps static persistence only while the packed query fits
+            # the Q stages; longer image batches drop it.
+            rows.append(dict(q_stage=1, is_static_persistent=False))
+            if kv_cache_spec.head_size != 256:
+                # Two Q stages exceed TMEM only at head_dim 256.
+                rows += [
+                    dict(q_stage=2, is_static_persistent=True),
+                    dict(q_stage=2, is_static_persistent=False),
+                ]
         return self._trace_dispatch(self.dispatch)(
-            zip_inputs(dict(q_stage=1, is_static_persistent=True, variant="")),
+            zip_inputs(*(dict(variant="") | row for row in rows)),
             is_single_batch=WarmupChoices(False),
             num_splits=split_counts,
             use_batch_lookup=WarmupChoices(False),
@@ -487,10 +502,24 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
         # The compile-only entry takes no mask_mod, so launch once on dummy
         # data with the arguments FlashAttentionImpl.forward passes.
         page, head_dim = compile_key.page_size, compile_key.head_dim
-        seqlen = 2 * page
+        capability = current_platform.get_device_capability()
+        if capability is not None and capability.major in (10, 11):
+            # One packed row past q_stage - 1 tiles selects the Q stage; a
+            # key without static persistence adds a tile of rows (as
+            # compile()).
+            seqlen = (
+                compile_key.q_stage - 1
+            ) * FA4_DENSE_Q_TILE // compile_key.qhead_per_kvhead + 1
+            if not compile_key.is_static_persistent:
+                seqlen += FA4_DENSE_Q_TILE
+            # One query row selects SwapAB.
+            seqlen = max(seqlen, 2)
+        else:
+            seqlen = 2 * page
+        num_blocks = (seqlen + page - 1) // page
         # KV cache layout as in forward: (blocks, kv_heads, page, 2 * head_dim).
         kv = torch.zeros(
-            2, 1, page, 2 * head_dim, dtype=compile_key.dtype, device="cuda"
+            num_blocks, 1, page, 2 * head_dim, dtype=compile_key.dtype, device="cuda"
         )
         k, v = kv.transpose(1, 2).split(head_dim, dim=-1)
         q = torch.zeros(
@@ -515,7 +544,9 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
             max_seqlen_k=seqlen,
             causal=False,
             window_size=None,
-            block_table=torch.arange(2, dtype=torch.int32, device="cuda")[None],
+            block_table=torch.arange(num_blocks, dtype=torch.int32, device="cuda")[
+                None
+            ],
             softcap=compile_key.softcap,
             fa_version=4,
             num_splits=compile_key.num_splits,
