@@ -113,8 +113,11 @@ def _get_vllm_prefill_hidden(
         pytest.param(
             {"backend": "FLASH_ATTN", "flash_attn_version": 4},
             marks=pytest.mark.skipif(
-                not current_platform.is_device_capability(90),
-                reason="SM90 Gemma-3 default with CUDA graphs",
+                not (
+                    current_platform.is_device_capability(90)
+                    or current_platform.is_device_capability_family(100)
+                ),
+                reason="SM90 / SM10x Gemma-3 default with CUDA graphs",
             ),
         ),
     ],
@@ -173,15 +176,19 @@ def _fa4_supported() -> bool:
 
 @pytest.mark.core_model
 @pytest.mark.skipif(
-    not current_platform.is_device_capability(90) or not _fa4_supported(),
-    reason="SM90 default with FA4 installed",
+    not (
+        current_platform.is_device_capability(90)
+        or current_platform.is_device_capability_family(100)
+    )
+    or not _fa4_supported(),
+    reason="SM90 / SM10x default with FA4 installed",
 )
 @pytest.mark.parametrize("case", ["default", "eager", "spec_decode", "float32", "dcp"])
-def test_gemma3_sm90_default_keeps_full_decode_graphs(case: str):
-    """The SM90 image-mask composite cannot capture full graphs with Gemma-3's
-    unclamped sliding window, so the default is FLASH_ATTN + FA4. Without
-    decode graphs the composite stays: FA4 launched eagerly is slower. Spec
-    decode keeps it too (FLASH_ATTN caps mm-prefix models at single-token
+def test_gemma3_default_keeps_full_decode_graphs(case: str):
+    """The SM90 / SM10x image-mask composites cannot capture full graphs with
+    Gemma-3's unclamped sliding window, so the default is FLASH_ATTN + FA4.
+    Without decode graphs the composite stays: FA4 launched eagerly is slower.
+    Spec decode keeps it too (FLASH_ATTN caps mm-prefix models at single-token
     decode graphs), and so does a dtype FA4 cannot serve. DCP keeps it as well:
     the FA backend's DCP path does not apply the image mask_mod."""
     from vllm.engine.arg_utils import EngineArgs
