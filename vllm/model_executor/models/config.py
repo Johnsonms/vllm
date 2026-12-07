@@ -247,7 +247,12 @@ class Gemma3ForConditionalGenerationConfig(VerifyAndUpdateConfig):
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
         """On SM90, the image-mask composite cannot capture full graphs with
         Gemma-3's unclamped sliding window; FA4 masks images itself and keeps
-        them. Only when decode graphs are full: eager FA4 decode is slower."""
+        them. Only when decode graphs are full: eager FA4 decode is slower.
+        Spec decode is excluded: FLASH_ATTN caps mm-prefix models at
+        UNIFORM_SINGLE_TOKEN_DECODE, so its multi-token decode batches would
+        fall back to PIECEWISE graphs and run FA4 eagerly."""
+        import torch
+
         from vllm.config.vllm import OptimizationLevel
         from vllm.v1.attention.backends.fa_utils import is_fa_version_supported
         from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -266,6 +271,10 @@ class Gemma3ForConditionalGenerationConfig(VerifyAndUpdateConfig):
             or not model_config.is_mm_prefix_lm
             or model_config.enforce_eager
             or not full_graphs
+            or vllm_config.speculative_config is not None
+            # The FA backend's DCP path runs without the image mask_mod.
+            or vllm_config.parallel_config.decode_context_parallel_size > 1
+            or model_config.dtype not in (torch.float16, torch.bfloat16)
             or attention_config.backend is not None
             or attention_config.flash_attn_version is not None
             or is_quantized_kv_cache(vllm_config.cache_config.cache_dtype)
