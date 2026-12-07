@@ -950,6 +950,35 @@ def test_sm100_explicit_mla_backend_wins_over_head_routing(blackwell_selection):
 
 
 @blackwell_only
+@pytest.mark.parametrize("head_size", [320, 512])
+def test_sm100_dense_mla_fa4_needs_576_head_size(head_size, blackwell_selection):
+    """FA4 MLA takes only the 512 latent + 64 rope shape. The other MLA head
+    sizes the MLA backends accept must not select it."""
+    with set_current_vllm_config(VllmConfig(cache_config=CacheConfig(block_size=64))):
+        backend = get_attn_backend(
+            head_size, torch.bfloat16, None, use_mla=True, num_heads=16
+        )
+    assert backend.get_name() != "FLASH_ATTN_MLA"
+
+
+@blackwell_only
+def test_sm100_dense_mla_fa4_is_not_batch_invariant(blackwell_selection):
+    """FA4 chooses its MLA decode kernel by batch size, so batch-invariant mode
+    must not select it."""
+    from vllm.v1.attention.backends.mla.flashattn_mla import FlashAttnMLABackend
+
+    assert not FlashAttnMLABackend.supports_batch_invariance()
+    with (
+        patch("vllm.envs.VLLM_BATCH_INVARIANT", True),
+        set_current_vllm_config(VllmConfig(cache_config=CacheConfig(block_size=64))),
+    ):
+        backend = get_attn_backend(
+            576, torch.bfloat16, None, use_mla=True, num_heads=16
+        )
+    assert backend.get_name() != "FLASH_ATTN_MLA"
+
+
+@blackwell_only
 def test_hopper_dense_mla_keeps_fa3(hopper_selection):
     from vllm.v1.attention.backends.fa_utils import get_flash_attn_mla_version
 
@@ -958,6 +987,11 @@ def test_hopper_dense_mla_keeps_fa3(hopper_selection):
         return_value=True,
     ):
         assert get_flash_attn_mla_version() == 3
+        from vllm.v1.attention.backends.mla.flashattn_mla import (
+            FlashAttnMLABackend,
+        )
+
+        assert FlashAttnMLABackend.supports_batch_invariance()
     with (
         patch(
             "vllm.vllm_flash_attn.flash_attn_interface.is_fa_version_supported",
