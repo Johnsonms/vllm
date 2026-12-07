@@ -121,8 +121,11 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
         use_batch_lookup: bool
         variant: str
         seqlen_k_capacity: int
-        # "causal", or "noncausal" or "dynamic" for document-range segments.
+        # "causal", or "noncausal" or "dynamic" for document-range segments,
+        # or "mm_prefix" for image ranges.
         mask: str = "causal"
+        # The mm_prefix mask_mod bakes the sliding window into its source.
+        mm_prefix_window_left: int | None = None
 
     @staticmethod
     def kernel(*args: Any, **kwargs: Any) -> Any:
@@ -170,6 +173,11 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
             variant=variant,
             seqlen_k_capacity=seqlen_k_capacity,
             mask=mask,
+            mm_prefix_window_left=(
+                window_size[0] + 1
+                if mask == "mm_prefix" and window_size[0] >= 0
+                else None
+            ),
         )
 
     def get_warmup_keys(
@@ -180,6 +188,7 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
         num_qo_heads: int,
         window_size: tuple[int, int],
         doc_segments: bool = False,
+        mm_prefix: bool = False,
     ) -> list[CompileKey]:
         capability = current_platform.get_device_capability()
         major = capability.major if capability is not None else None
@@ -253,6 +262,19 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
             split_counts = WarmupChoices(1, 32, 64, 128, 256)
             if doc_segments:
                 masks = WarmupChoices("causal", "noncausal", "dynamic")
+        elif major == 9 and mm_prefix:
+            # Image batches compile the mm_prefix mask_mod unsplit and, under
+            # full graphs (at most max_cudagraph_capture_size tokens), split.
+            q_tiles = zip_inputs(dict(q_stage=1, is_static_persistent=True, variant=""))
+            max_splits = (
+                vllm_config.attention_config.flash_attn_max_num_splits_for_cuda_graph
+            )
+            split_counts = (
+                WarmupChoices(0, max_splits)
+                if vllm_config.compilation_config.cudagraph_mode.has_full_cudagraphs()
+                else WarmupChoices(0)
+            )
+            masks = WarmupChoices("mm_prefix")
         else:
             return []
 
@@ -272,7 +294,7 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
                     or (num_splits == 1 and variant in ("", "packed_tile"))
                 )
                 # One split variant covers the forward kernel for each mask.
-                and (mask == "causal" or num_splits in (1, 32))
+                and (mask in ("causal", "mm_prefix") or num_splits in (1, 32))
             ),
             dtype=vllm_config.model_config.dtype,
             num_qo_heads=num_qo_heads,
@@ -286,6 +308,9 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
         )
 
     def compile(self, compile_key: CompileKey) -> None:
+        if compile_key.mask == "mm_prefix":
+            self._compile_mm_prefix(compile_key)
+            return
         assert compile_flash_attn_varlen_func_from_specs is not None
         from vllm.vllm_flash_attn.cute.interface import BIN_BATCH_SEARCH_THRESH
 
@@ -399,6 +424,49 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
                     ),
                     cu_seqlens=torch.empty((3,), dtype=torch.int32, device="cuda"),
                 )
+
+    def _compile_mm_prefix(self, compile_key: CompileKey) -> None:
+        # The compile-only entry takes no mask_mod, so launch once on dummy
+        # data with the arguments FlashAttentionImpl.forward passes.
+        page, head_dim = compile_key.page_size, compile_key.head_dim
+        seqlen = 2 * page
+        # KV cache layout as in forward: (blocks, kv_heads, page, 2 * head_dim).
+        kv = torch.zeros(
+            2, 1, page, 2 * head_dim, dtype=compile_key.dtype, device="cuda"
+        )
+        k, v = kv.transpose(1, 2).split(head_dim, dim=-1)
+        q = torch.zeros(
+            seqlen,
+            compile_key.qhead_per_kvhead,
+            head_dim,
+            dtype=compile_key.dtype,
+            device="cuda",
+        )
+        cu_seqlens_q = torch.tensor([0, seqlen], dtype=torch.int32, device="cuda")
+        q_ranges = torch.tensor(
+            [[0, seqlen - 1]] * seqlen, dtype=torch.int32, device="cuda"
+        )
+        self.kernel(
+            q=q,
+            k=k,
+            v=v,
+            out=torch.empty_like(q),
+            cu_seqlens_q=cu_seqlens_q,
+            max_seqlen_q=seqlen,
+            seqused_k=cu_seqlens_q[1:],
+            max_seqlen_k=seqlen,
+            causal=False,
+            window_size=None,
+            block_table=torch.arange(2, dtype=torch.int32, device="cuda")[None],
+            softcap=compile_key.softcap,
+            fa_version=4,
+            num_splits=compile_key.num_splits,
+            mask_mod=_make_mm_prefix_mask_mod(
+                sliding_window=0,
+                sliding_window_left=compile_key.mm_prefix_window_left,
+            ),
+            aux_tensors=[q_ranges, cu_seqlens_q],
+        )
 
     def __call__(
         self,
@@ -868,6 +936,15 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
                     num_qo_heads=self.num_heads_q,
                     window_size=window_sizes.pop() or (-1, -1),
                     doc_segments=self.use_doc_segments,
+                    # Not under a composite backend, which sends images to
+                    # another child. Unclamped windows only (Gemma-3).
+                    mm_prefix=self.model_config.is_mm_prefix_lm
+                    and not self.use_doc_segments
+                    and all(
+                        isinstance(layer.impl, FlashAttentionImpl)
+                        and not getattr(layer, "mm_prefix_clamp_sliding_window", False)
+                        for layer in layers.values()
+                    ),
                 )
 
         self.dcp_world_size, self.dcp_rank = get_dcp_world_size_and_rank(

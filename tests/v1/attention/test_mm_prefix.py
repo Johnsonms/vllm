@@ -56,6 +56,7 @@ if _fa4_available():
     from vllm.config import set_current_vllm_config
     from vllm.v1.attention.backends.fa_utils import get_flash_attn_version
     from vllm.v1.attention.backends.flash_attn import (
+        _FA4_DENSE_ATTENTION_KERNEL,
         FlashAttentionImpl,
         FlashAttentionMetadataBuilder,
         _make_mm_prefix_mask_mod,
@@ -631,6 +632,20 @@ def test_mm_prefix_kv_cache_path(head_size: int):
         )
         assert impl.head_size == head_size == kv_cache_spec.head_size
 
+        # On SM90 the startup warmup must cover the kernel image batches run.
+        warmed = None
+        if current_platform.is_device_capability(90):
+            from vllm.vllm_flash_attn.cute.interface import _flash_attn_fwd
+
+            _FA4_DENSE_ATTENTION_KERNEL.warmup(
+                vllm_config=vllm_config,
+                kv_cache_spec=kv_cache_spec,
+                num_qo_heads=num_heads,
+                window_size=impl.sliding_window,
+                mm_prefix=True,
+            )
+            warmed = set(_flash_attn_fwd.compile_cache.cache)
+
         mock_layer = MockAttentionLayer(DEVICE)
         output = torch.empty_like(query)
         impl.do_kv_cache_update(
@@ -639,6 +654,8 @@ def test_mm_prefix_kv_cache_path(head_size: int):
         actual = impl.forward(
             mock_layer, query, key, value, kv_cache, attn_metadata, output=output
         )
+        if warmed is not None:
+            assert set(_flash_attn_fwd.compile_cache.cache) == warmed
 
     ref_args = (query, k_fulls, v_fulls, PAGED_QUERY_LENS, PAGED_SEQ_LENS)
     expected = _dense_reference(*ref_args, PAGED_MM_RANGES, SLIDING_WINDOW, scale)
