@@ -668,9 +668,12 @@ def test_mm_prefix_kv_cache_path(head_size: int, batch_name: str):
         mock_layer = MockAttentionLayer(DEVICE)
         output = torch.empty_like(query)
         with ExitStack() as stack:
-            # On SM90 the startup warmup must cover the kernel image batches run.
+            # On SM90 / SM10x the startup warmup must cover the kernel image
+            # batches run.
             warmed = None
-            if current_platform.is_device_capability(90):
+            if current_platform.is_device_capability(
+                90
+            ) or current_platform.is_device_capability_family(100):
                 fwd_cache = stack.enter_context(_empty_fa4_fwd_cache())
                 _FA4_DENSE_ATTENTION_KERNEL.warmup(
                     vllm_config=vllm_config,

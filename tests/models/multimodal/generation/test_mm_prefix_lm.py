@@ -109,7 +109,10 @@ def _fa4_supported() -> bool:
 
 
 # The Gemma-3 default switches to FLASH_ATTN + FA4 here.
-FA4_DEFAULT_PLATFORM = current_platform.is_device_capability(90) and _fa4_supported()
+FA4_DEFAULT_PLATFORM = (
+    current_platform.is_device_capability(90)
+    or current_platform.is_device_capability_family(100)
+) and _fa4_supported()
 FA4 = {"backend": "FLASH_ATTN", "flash_attn_version": 4}
 
 
@@ -125,7 +128,7 @@ FA4 = {"backend": "FLASH_ATTN", "flash_attn_version": 4}
         pytest.param(
             FA4,
             marks=pytest.mark.skipif(
-                not FA4_DEFAULT_PLATFORM, reason="SM90 with FA4 installed"
+                not FA4_DEFAULT_PLATFORM, reason="SM90 / SM10x with FA4 installed"
             ),
         ),
     ],
@@ -177,13 +180,13 @@ def test_mm_prefix_lm_e2e(
 
 
 @pytest.mark.core_model
-@pytest.mark.skipif(not FA4_DEFAULT_PLATFORM, reason="SM90 with FA4 installed")
+@pytest.mark.skipif(not FA4_DEFAULT_PLATFORM, reason="SM90 / SM10x with FA4 installed")
 @pytest.mark.parametrize("case", ["default", "eager", "spec_decode", "float32", "dcp"])
-def test_gemma3_sm90_default_keeps_full_decode_graphs(case: str):
-    """The SM90 image-mask composite cannot capture full graphs with Gemma-3's
-    unclamped sliding window, so the default is FLASH_ATTN + FA4. Without
-    decode graphs the composite stays: FA4 launched eagerly is slower. Spec
-    decode keeps it too (FLASH_ATTN caps mm-prefix models at single-token
+def test_gemma3_default_keeps_full_decode_graphs(case: str):
+    """The SM90 / SM10x image-mask composites cannot capture full graphs with
+    Gemma-3's unclamped sliding window, so the default is FLASH_ATTN + FA4.
+    Without decode graphs the composite stays: FA4 launched eagerly is slower.
+    Spec decode keeps it too (FLASH_ATTN caps mm-prefix models at single-token
     decode graphs), and so does a dtype FA4 cannot serve. DCP keeps it as well:
     the FA backend's DCP path does not apply the image mask_mod."""
     from vllm.engine.arg_utils import EngineArgs
@@ -232,7 +235,7 @@ def _full_cudagraphs(worker) -> bool:
 
 
 @pytest.mark.core_model
-@pytest.mark.skipif(not FA4_DEFAULT_PLATFORM, reason="SM90 with FA4 installed")
+@pytest.mark.skipif(not FA4_DEFAULT_PLATFORM, reason="SM90 / SM10x with FA4 installed")
 def test_gemma3_default_full_decode_graphs_match_piecewise(
     vllm_runner: type[VllmRunner],
     image_assets: ImageTestAssets,
