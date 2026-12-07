@@ -105,13 +105,26 @@ def _get_vllm_prefill_hidden(
 @pytest.mark.skipif(
     current_platform.is_rocm(), reason="ROCm attention has accuracy issue for this test"
 )
-@pytest.mark.parametrize("attention_backend", [None, "FLASHINFER"])
+@pytest.mark.parametrize(
+    "attention_config",
+    [
+        None,
+        {"backend": "FLASHINFER"},
+        pytest.param(
+            {"backend": "FLASH_ATTN", "flash_attn_version": 4},
+            marks=pytest.mark.skipif(
+                not current_platform.is_device_capability(90),
+                reason="SM90 Gemma-3 default with CUDA graphs",
+            ),
+        ),
+    ],
+)
 def test_mm_prefix_lm_e2e(
     hf_runner: type[HfRunner],
     vllm_runner: type[VllmRunner],
     image_assets: ImageTestAssets,
     monkeypatch: pytest.MonkeyPatch,
-    attention_backend: str | None,
+    attention_config: dict[str, Any] | None,
 ):
     """Regression: Gemma3 native prefill must apply image prefix-LM mask."""
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
@@ -120,7 +133,7 @@ def test_mm_prefix_lm_e2e(
     vllm_runner_kwargs: dict[str, Any] = {
         "mm_processor_cache_gb": 0,
         "mm_processor_kwargs": {"do_pan_and_scan": True},
-        "attention_backend": attention_backend,
+        "attention_config": attention_config,
     }
     vllm_hidden = _get_vllm_prefill_hidden(vllm_runner, image, vllm_runner_kwargs)
 
@@ -150,6 +163,34 @@ def test_mm_prefix_lm_e2e(
         "Gemma3 mm-prefix-LM image prefill hidden states should be close to HF; "
         f"got {image_cos=}"
     )
+
+
+@pytest.mark.core_model
+@pytest.mark.skipif(
+    not current_platform.is_device_capability(90), reason="SM90 default"
+)
+@pytest.mark.parametrize("enforce_eager", [False, True])
+def test_gemma3_sm90_default_keeps_full_decode_graphs(enforce_eager: bool):
+    """The SM90 image-mask composite cannot capture full graphs with Gemma-3's
+    unclamped sliding window, so the default is FLASH_ATTN + FA4. Without
+    decode graphs the composite stays: FA4 launched eagerly is slower."""
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+    config = EngineArgs(
+        MODEL,
+        max_model_len=4096,
+        enforce_eager=enforce_eager,
+        limit_mm_per_prompt={"image": 1},
+    ).create_engine_config()
+    attention_config = config.attention_config
+    if enforce_eager:
+        assert attention_config.backend is None
+        assert attention_config.flash_attn_version is None
+    else:
+        assert attention_config.backend == AttentionBackendEnum.FLASH_ATTN
+        assert attention_config.flash_attn_version == 4
+        assert config.compilation_config.cudagraph_mode.has_full_cudagraphs()
 
 
 @pytest.mark.core_model
