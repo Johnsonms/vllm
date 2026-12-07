@@ -7,6 +7,7 @@ import sys
 from importlib.metadata import distribution
 from pathlib import Path
 from types import ModuleType
+from typing import NamedTuple
 from unittest.mock import Mock
 
 import pytest
@@ -30,6 +31,14 @@ def flash_attn_interface():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+class _TensorwiseScales(NamedTuple):
+    """Stand-in for FA4's TensorwiseScales (the cute interface is mocked)."""
+
+    q: torch.Tensor | None = None
+    k: torch.Tensor | None = None
+    v: torch.Tensor | None = None
 
 
 @pytest.mark.parametrize("batch_size", [1, 3])
@@ -60,6 +69,9 @@ def test_fa4_descale_layout(
     fwd = Mock(return_value=(out, None, None, None, None))
     cute_interface = ModuleType("vllm.vllm_flash_attn.cute.interface")
     monkeypatch.setattr(cute_interface, "_flash_attn_fwd", fwd, raising=False)
+    monkeypatch.setattr(
+        cute_interface, "TensorwiseScales", _TensorwiseScales, raising=False
+    )
     monkeypatch.setitem(sys.modules, cute_interface.__name__, cute_interface)
     cu_seqlens = torch.arange(batch_size + 1, dtype=torch.int32, device="cpu")
 
@@ -76,8 +88,9 @@ def test_fa4_descale_layout(
     )
 
     fwd.assert_called_once()
+    scales = fwd.call_args.kwargs["scales"]
     for name, original in descales.items():
-        actual = fwd.call_args.kwargs[name]
+        actual = getattr(scales, name.removesuffix("_descale"))
         if dtype == torch.bfloat16 or original is None:
             assert actual is None
         else:

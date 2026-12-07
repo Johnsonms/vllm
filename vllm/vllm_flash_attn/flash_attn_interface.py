@@ -469,6 +469,9 @@ def flash_attn_varlen_func(
         # contiguous() can be a no-op for scalar.expand(1, 1), whose
         # strides are (0, 0), so explicitly clone incompatible layouts.
         # SM90 native FP8 (FP8 Q) reads broadcast descales without a copy.
+        # One tensor passed as both K and V descale stays one tensor: with qv
+        # (MLA), FA4 requires scales.k is scales.v.
+        kv_descale_shared = k_descale is not None and k_descale is v_descale
         if not (
             q.dtype == torch.float8_e4m3fn
             and torch.cuda.get_device_capability()[0] == 9
@@ -479,8 +482,13 @@ def flash_attn_varlen_func(
                 else t
                 for t in (q_descale, k_descale, v_descale)
             )
+        if kv_descale_shared:
+            v_descale = k_descale
 
-        from vllm.vllm_flash_attn.cute.interface import _flash_attn_fwd
+        from vllm.vllm_flash_attn.cute.interface import (
+            TensorwiseScales,
+            _flash_attn_fwd,
+        )
 
         # SM90 d512 accepts native FP16/BF16 Q and paged E4M3 K/V.
         # It uses compensated FP8 MMA with FP32 running accumulation.
@@ -512,9 +520,9 @@ def flash_attn_varlen_func(
             block_sparse_tensors=block_sparse_tensors,
             aux_tensors=aux_tensors,
             aux_tensor_leading_dims=aux_tensor_leading_dims,
-            q_descale=None if fa4_fp8_kv_dequant else q_descale,
-            k_descale=k_descale,
-            v_descale=v_descale,
+            scales=TensorwiseScales(
+                None if fa4_fp8_kv_dequant else q_descale, k_descale, v_descale
+            ),
             output_scale=output_scale,
             fp8_kv_dequant=fa4_fp8_kv_dequant,
         )
