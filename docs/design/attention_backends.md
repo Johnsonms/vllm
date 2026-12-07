@@ -147,6 +147,8 @@ Priority is **1 = highest** (tried first).
 
 --8<-- "gen:priority-mla"
 
+> **\*** On SM 10.x, dense MLA prefers `FLASH_ATTN_MLA` (FA4) first when the model has <= 64 query heads per rank; the list above is the order for more heads. FP8 KV cache and DCP fall through to `FLASHINFER_MLA`.
+>
 > **\*** For sparse MLA, FP8 KV cache always prefers `FLASHINFER_MLA_SPARSE`. With BF16 KV cache, `FLASH_ATTN_MLA_SPARSE_FA4` (then `FLASHINFER_MLA_SPARSE`) is preferred for low query-head counts (<= 16) on SM 10.x, while `FLASHMLA_SPARSE` is preferred otherwise.
 >
 > **Note:** ROCm and CPU platforms have their own selection logic. See the platform-specific documentation for details.

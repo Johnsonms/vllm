@@ -237,12 +237,15 @@ def test_backend_selection(
                     elif name == "FLASH_ATTN_MLA":
                         from vllm.v1.attention.backends.fa_utils import (
                             flash_attn_supports_mla,
+                            get_flash_attn_mla_version,
                         )
 
                         if not flash_attn_supports_mla():
                             pytest.skip(
                                 "FlashAttention MLA not supported on this platform"
                             )
+                        if use_dcp and get_flash_attn_mla_version() == 4:
+                            pytest.skip("FA4 FlashAttention MLA has no DCP support")
                         backend = get_attn_backend(
                             576, torch.float16, None, use_mla=use_mla
                         )
@@ -290,6 +293,11 @@ def test_supported_backend_preserves_dcp_eligibility(backend_name, default_vllm_
     """DCP opt-ins preserve eligibility and unrelated configuration restrictions."""
     if backend_name.startswith("ROCM_") and not current_platform.is_rocm():
         pytest.skip("ROCm-specific backend")
+    if backend_name == "FLASH_ATTN_MLA":
+        from vllm.v1.attention.backends.fa_utils import get_flash_attn_mla_version
+
+        if get_flash_attn_mla_version() == 4:
+            pytest.skip("FA4 FlashAttention MLA has no DCP support")
     try:
         backend_cls = AttentionBackendEnum[backend_name].get_class()
     except ImportError as error:
@@ -867,3 +875,97 @@ def test_gemma4_without_fa4_backend(architecture, kv_cache_dtype, expected):
     ):
         Gemma4Config.verify_and_update_config(config)
     assert config.attention_config.backend == AttentionBackendEnum[expected]
+
+
+@blackwell_only
+@pytest.mark.parametrize(
+    "num_heads, expected",
+    [
+        (16, "FLASH_ATTN_MLA"),
+        (32, "FLASH_ATTN_MLA"),
+        (64, "FLASH_ATTN_MLA"),
+        (128, "FLASHINFER_MLA"),
+        (None, "FLASHINFER_MLA"),
+    ],
+)
+def test_sm100_dense_mla_prefers_fa4_at_64_heads_or_fewer(
+    num_heads, expected, blackwell_selection
+):
+    """Dense MLA decode on SM10x: FA4 (FLASH_ATTN_MLA) leads at <= 64 heads per
+    rank, FLASHINFER_MLA at more (FA4 loses at 128 heads with small batches)."""
+    from vllm.v1.attention.backends.fa_utils import get_flash_attn_mla_version
+
+    assert get_flash_attn_mla_version() == 4
+    with set_current_vllm_config(VllmConfig(cache_config=CacheConfig(block_size=64))):
+        backend = get_attn_backend(
+            576, torch.bfloat16, None, use_mla=True, num_heads=num_heads
+        )
+    assert backend.get_name() == expected
+
+
+@blackwell_only
+@pytest.mark.parametrize(
+    "kv_cache_dtype, use_dcp",
+    [("fp8", False), ("fp8_e4m3", False), ("auto", True)],
+)
+def test_sm100_dense_mla_fa4_falls_back_to_flashinfer(
+    kv_cache_dtype, use_dcp, blackwell_selection
+):
+    """FA4 MLA takes only FP16 / BF16 KV and no DCP; those keep FLASHINFER_MLA."""
+    vllm_config = VllmConfig(
+        cache_config=CacheConfig(block_size=64),
+        parallel_config=ParallelConfig(
+            distributed_executor_backend="mp" if use_dcp else None,
+            tensor_parallel_size=2 if use_dcp else 1,
+            decode_context_parallel_size=2 if use_dcp else 1,
+        ),
+    )
+    with set_current_vllm_config(vllm_config):
+        backend = get_attn_backend(
+            576, torch.bfloat16, kv_cache_dtype, use_mla=True, num_heads=16
+        )
+    assert backend.get_name() == "FLASHINFER_MLA"
+
+
+@blackwell_only
+def test_sm100_explicit_mla_backend_wins_over_head_routing(blackwell_selection):
+    vllm_config = VllmConfig(
+        cache_config=CacheConfig(block_size=64),
+        attention_config=AttentionConfig(backend=AttentionBackendEnum.FLASHINFER_MLA),
+    )
+    with set_current_vllm_config(vllm_config):
+        backend = get_attn_backend(
+            576, torch.bfloat16, None, use_mla=True, num_heads=16
+        )
+    assert backend.get_name() == "FLASHINFER_MLA"
+    vllm_config = VllmConfig(
+        cache_config=CacheConfig(block_size=64),
+        attention_config=AttentionConfig(backend=AttentionBackendEnum.FLASH_ATTN_MLA),
+    )
+    with set_current_vllm_config(vllm_config):
+        backend = get_attn_backend(
+            576, torch.bfloat16, None, use_mla=True, num_heads=128
+        )
+    assert backend.get_name() == "FLASH_ATTN_MLA"
+
+
+@blackwell_only
+def test_hopper_dense_mla_keeps_fa3(hopper_selection):
+    from vllm.v1.attention.backends.fa_utils import get_flash_attn_mla_version
+
+    with patch(
+        "vllm.vllm_flash_attn.flash_attn_interface.is_fa_version_supported",
+        return_value=True,
+    ):
+        assert get_flash_attn_mla_version() == 3
+    with (
+        patch(
+            "vllm.vllm_flash_attn.flash_attn_interface.is_fa_version_supported",
+            return_value=True,
+        ),
+        set_current_vllm_config(VllmConfig(cache_config=CacheConfig(block_size=64))),
+    ):
+        backend = get_attn_backend(
+            576, torch.bfloat16, None, use_mla=True, num_heads=128
+        )
+    assert backend.get_name() == "FLASH_ATTN_MLA"
