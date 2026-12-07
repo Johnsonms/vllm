@@ -747,6 +747,14 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         vllm_config: "VllmConfig",
         kv_cache_spec: "KVCacheSpec",
     ) -> AttentionCGSupport:
+        # Graphs are captured without image masks, and only single-token
+        # queries never need one.
+        if vllm_config.model_config.is_mm_prefix_lm:
+            return min(
+                cls._cudagraph_support,
+                AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE,
+                key=lambda s: s.value,
+            )
         return cls._cudagraph_support
 
     def _get_scheduler_metadata(
