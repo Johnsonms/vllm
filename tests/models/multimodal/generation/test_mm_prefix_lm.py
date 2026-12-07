@@ -113,8 +113,11 @@ def _get_vllm_prefill_hidden(
         pytest.param(
             {"backend": "FLASH_ATTN", "flash_attn_version": 4},
             marks=pytest.mark.skipif(
-                not current_platform.is_device_capability(90),
-                reason="SM90 Gemma-3 default with CUDA graphs",
+                not (
+                    current_platform.is_device_capability(90)
+                    or current_platform.is_device_capability_family(100)
+                ),
+                reason="SM90 / SM10x Gemma-3 default with CUDA graphs",
             ),
         ),
     ],
@@ -167,13 +170,17 @@ def test_mm_prefix_lm_e2e(
 
 @pytest.mark.core_model
 @pytest.mark.skipif(
-    not current_platform.is_device_capability(90), reason="SM90 default"
+    not (
+        current_platform.is_device_capability(90)
+        or current_platform.is_device_capability_family(100)
+    ),
+    reason="SM90 / SM10x default",
 )
 @pytest.mark.parametrize("enforce_eager", [False, True])
-def test_gemma3_sm90_default_keeps_full_decode_graphs(enforce_eager: bool):
-    """The SM90 image-mask composite cannot capture full graphs with Gemma-3's
-    unclamped sliding window, so the default is FLASH_ATTN + FA4. Without
-    decode graphs the composite stays: FA4 launched eagerly is slower."""
+def test_gemma3_default_keeps_full_decode_graphs(enforce_eager: bool):
+    """The SM90 / SM10x image-mask composites cannot capture full graphs with
+    Gemma-3's unclamped sliding window, so the default is FLASH_ATTN + FA4.
+    Without decode graphs the composite stays: FA4 launched eagerly is slower."""
     from vllm.engine.arg_utils import EngineArgs
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
 

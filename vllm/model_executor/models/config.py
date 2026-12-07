@@ -245,9 +245,10 @@ class Gemma3TextModelConfig(VerifyAndUpdateConfig):
 class Gemma3ForConditionalGenerationConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
-        """On SM90, the image-mask composite cannot capture full graphs with
-        Gemma-3's unclamped sliding window; FA4 masks images itself and keeps
-        them. Only when decode graphs are full: eager FA4 decode is slower."""
+        """On SM90 and SM10x, the image-mask composite cannot capture full
+        graphs with Gemma-3's unclamped sliding window; FA4 masks images itself
+        and keeps them. Only when decode graphs are full: eager FA4 decode is
+        slower."""
         from vllm.config.vllm import OptimizationLevel
         from vllm.v1.attention.backends.fa_utils import is_fa_version_supported
         from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -262,7 +263,10 @@ class Gemma3ForConditionalGenerationConfig(VerifyAndUpdateConfig):
             full_graphs = cudagraph_mode.has_full_cudagraphs()
         if (
             not current_platform.is_cuda()
-            or not current_platform.is_device_capability(90)
+            or not (
+                current_platform.is_device_capability(90)
+                or current_platform.is_device_capability_family(100)
+            )
             or not model_config.is_mm_prefix_lm
             or model_config.enforce_eager
             or not full_graphs
@@ -276,7 +280,7 @@ class Gemma3ForConditionalGenerationConfig(VerifyAndUpdateConfig):
         attention_config.backend = AttentionBackendEnum.FLASH_ATTN
         attention_config.flash_attn_version = 4
         logger.info(
-            "Gemma-3 multimodal on SM90: using FLASH_ATTN with FA4 so image "
+            "Gemma-3 multimodal: using FLASH_ATTN with FA4 so image "
             "masks run in FA4 and decode keeps full CUDA graphs."
         )
 
