@@ -2042,8 +2042,27 @@ def _make_mm_prefix_mask_mod(
             keep = keep | ((kv_idx >= r_start) & (kv_idx <= r_end))
             return keep
 
+    @cute.jit
+    def kv_bounds(q_idx_min, q_idx_max, seqlen_info, aux_tensors):
+        """Keys outside which rows [q_idx_min, q_idx_max) keep nothing, so FA4
+        skips those KV blocks. Ranges are disjoint and ordered: the first row's
+        range starts lowest and the last row's ends highest."""
+        q_ranges = aux_tensors[0]
+        last_q = seqlen_info.seqlen_q - Int32(1)
+        first = cutlass.max(seqlen_info.offset_q + cutlass.min(q_idx_min, last_q), 0)
+        last = cutlass.max(seqlen_info.offset_q + cutlass.min(q_idx_max - 1, last_q), 0)
+        ctx_off = seqlen_info.seqlen_k - seqlen_info.seqlen_q
+        lo = Int32(0)
+        if cutlass.const_expr(sliding_window_left is not None):
+            lo = q_idx_min + ctx_off - Int32(sliding_window_left - 1)
+        r_start = q_ranges[first, 0]
+        if r_start >= 0:
+            lo = cutlass.min(lo, r_start)
+        return lo, cutlass.max(q_idx_max + ctx_off, q_ranges[last, 1] + 1)
+
     mm_prefix_mask_mod.use_fast_sampling = True
     mm_prefix_mask_mod.__vec_size__ = 1  # _load_q_range takes lane 0 of q_idx
+    mm_prefix_mask_mod.__kv_bounds__ = kv_bounds
     return mm_prefix_mask_mod
 
 
