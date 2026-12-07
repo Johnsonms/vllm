@@ -28,7 +28,7 @@ from vllm.v1.attention.backend import (
 from vllm.v1.attention.backends.fa_utils import (
     flash_attn_supports_mla,
     flash_attn_varlen_func,
-    get_flash_attn_version,
+    get_flash_attn_mla_version,
     get_scheduler_metadata,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, is_quantized_kv_cache
@@ -64,7 +64,13 @@ class FlashAttnMLABackend(MLACommonBackend):
 
     @classmethod
     def supports_compute_capability(cls, capability: DeviceCapability) -> bool:
-        return capability.major == 9
+        # SM90: FA3. SM100 / SM103: FA4 absorbed MLA.
+        return capability.major in (9, 10)
+
+    @classmethod
+    def supports_dcp(cls) -> bool:
+        # vLLM's FA4 wrapper has no context-parallel (cp_*) arguments.
+        return get_flash_attn_mla_version() != 4 and super().supports_dcp()
 
     @classmethod
     def supports_combination(
@@ -142,7 +148,8 @@ class FlashAttnMLAMetadataBuilder(MLACommonMetadataBuilder[FlashAttnMLAMetadata]
             supports_dcp_with_varlen=(interleave_size == 1),
         )
         self.max_num_splits = 0  # No upper bound on the number of splits.
-        self.fa_aot_schedule = get_flash_attn_version() == 3
+        self.fa_version = get_flash_attn_mla_version()
+        self.fa_aot_schedule = self.fa_version == 3
 
         self.use_full_cuda_graph = (
             self.compilation_config.cudagraph_mode.has_full_cudagraphs()
@@ -226,7 +233,13 @@ class FlashAttnMLAMetadataBuilder(MLACommonMetadataBuilder[FlashAttnMLAMetadata]
         # keeps FA3's choice, which small long-context decodes rely on.
         max_num_splits = 1
         if not envs.VLLM_BATCH_INVARIANT:
-            if not self.max_cudagraph_size:
+            if self.fa_version == 4:
+                # FA4 sizes the split from host shapes (max_seq_len is
+                # max_model_len during capture) and allocates its partials
+                # per call, so auto is graph-safe. An explicit 1 is up to
+                # 21x slower on long-context decode.
+                max_num_splits = 0
+            elif not self.max_cudagraph_size:
                 max_num_splits = 0
             elif num_decode_tokens <= self.max_cudagraph_size:
                 max_num_splits = self.max_num_splits
@@ -324,6 +337,11 @@ class FlashAttnMLAImpl(MLACommonImpl[FlashAttnMLAMetadata]):
         )
 
         assert flash_attn_supports_mla(), "FlashAttnMLA is not supported on this device"
+        self.fa_version = get_flash_attn_mla_version()
+        if self.fa_version == 4 and self.dcp_world_size > 1:
+            raise NotImplementedError(
+                "FlashAttnMLA with FA4 does not support decode context parallelism"
+            )
 
         unsupported_features = [alibi_slopes, sliding_window, logits_soft_cap]
         if any(unsupported_features):
@@ -386,7 +404,7 @@ class FlashAttnMLAImpl(MLACommonImpl[FlashAttnMLAMetadata]):
             softmax_scale=self.scale,
             causal=True,
             return_softmax_lse=self.need_to_return_lse_for_decode,
-            fa_version=3,  # only version 3 is supported
+            fa_version=self.fa_version,
             scheduler_metadata=attn_metadata.decode.scheduler_metadata,
             num_splits=attn_metadata.decode.max_num_splits,
             cp_world_size=self.dcp_world_size,
@@ -396,7 +414,10 @@ class FlashAttnMLAImpl(MLACommonImpl[FlashAttnMLAMetadata]):
 
         if self.need_to_return_lse_for_decode:
             o, lse = attn_out
-            # FA returns LSE in shape [ H, B ] but DCP wants [ B, H ]
+            if self.fa_version == 4:
+                # FA4's q_v path already returns LSE as [ B, H ].
+                return o, lse
+            # FA3 returns LSE in shape [ H, B ] but DCP wants [ B, H ]
             return o, lse.transpose(0, 1)  # [ H, B ] -> [ B, H ]
         else:
             o = attn_out
