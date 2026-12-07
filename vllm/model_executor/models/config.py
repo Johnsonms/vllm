@@ -242,6 +242,45 @@ class Gemma3TextModelConfig(VerifyAndUpdateConfig):
         hf_config.is_causal = not hf_config.use_bidirectional_attention
 
 
+class Gemma3ForConditionalGenerationConfig(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        """On SM90, the image-mask composite cannot capture full graphs with
+        Gemma-3's unclamped sliding window; FA4 masks images itself and keeps
+        them. Only when decode graphs are full: eager FA4 decode is slower."""
+        from vllm.config.vllm import OptimizationLevel
+        from vllm.v1.attention.backends.fa_utils import is_fa_version_supported
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+        from vllm.v1.kv_cache_interface import is_quantized_kv_cache
+
+        model_config = vllm_config.model_config
+        attention_config = vllm_config.attention_config
+        cudagraph_mode = vllm_config.compilation_config.cudagraph_mode
+        if cudagraph_mode is None:
+            full_graphs = vllm_config.optimization_level >= OptimizationLevel.O2
+        else:
+            full_graphs = cudagraph_mode.has_full_cudagraphs()
+        if (
+            not current_platform.is_cuda()
+            or not current_platform.is_device_capability(90)
+            or not model_config.is_mm_prefix_lm
+            or model_config.enforce_eager
+            or not full_graphs
+            or attention_config.backend is not None
+            or attention_config.flash_attn_version is not None
+            or is_quantized_kv_cache(vllm_config.cache_config.cache_dtype)
+            or envs.VLLM_BATCH_INVARIANT
+            or not is_fa_version_supported(4)
+        ):
+            return
+        attention_config.backend = AttentionBackendEnum.FLASH_ATTN
+        attention_config.flash_attn_version = 4
+        logger.info(
+            "Gemma-3 multimodal on SM90: using FLASH_ATTN with FA4 so image "
+            "masks run in FA4 and decode keeps full CUDA graphs."
+        )
+
+
 class MuseGlimmerAttentionConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
@@ -2008,6 +2047,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "EmbeddingGemma2Model": EmbeddingGemma2ModelConfig,
     "ErgoForCausalLM": ErgoForCausalLMConfig,
     "Ernie4_5_VLMoeForConditionalGeneration": Ernie4_5_VLMoeForConditionalGenerationConfig,  # noqa: E501
+    "Gemma3ForConditionalGeneration": Gemma3ForConditionalGenerationConfig,
     "Gemma3TextModel": Gemma3TextModelConfig,
     "Gemma4ForCausalLM": Gemma4Config,
     "Gemma4ForConditionalGeneration": Gemma4Config,
