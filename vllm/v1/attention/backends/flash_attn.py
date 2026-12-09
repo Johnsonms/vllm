@@ -213,6 +213,9 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
         batch_lookups = WarmupChoices(False)
         masks = WarmupChoices("causal")
         seqlen_k_capacity = FA4_DENSE_MAX_SEQLEN_K
+        # Global head_dim 512 layers of an image model take the hd512 branch
+        # below, so their image mask_mod keys are added after it.
+        hd512_image_keys = False
         if major in (10, 11) and (8 <= head_dim <= 128 or head_dim == 256):
             from vllm.vllm_flash_attn.cute.interface import BIN_BATCH_SEARCH_THRESH
 
@@ -262,6 +265,7 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
             split_counts = WarmupChoices(1, 32, 64, 128, 256)
             if doc_segments:
                 masks = WarmupChoices("causal", "noncausal", "dynamic")
+            hd512_image_keys = mm_prefix
         elif major == 9 and mm_prefix:
             # Image batches compile the mm_prefix mask_mod unsplit and split. The
             # FA4 group leaves the split request at auto (0), so FA4 may split an
@@ -277,10 +281,9 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
         else:
             return []
 
-        return self._trace_dispatch(self.dispatch)(
-            q_tiles,
+        dispatch = functools.partial(
+            self._trace_dispatch(self.dispatch),
             is_single_batch=single_batches,
-            num_splits=split_counts,
             use_batch_lookup=batch_lookups,
             # SplitKV schedules with a tile semaphore, not the batch lookup.
             _when=lambda *, num_splits, use_batch_lookup, variant, mask: (
@@ -303,8 +306,20 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
             window_size=WarmupChoices(window_size),
             softcap=softcap,
             seqlen_k_capacity=seqlen_k_capacity,
-            mask=masks,
         )
+        keys = dispatch(q_tiles, num_splits=split_counts, mask=masks)
+        if hd512_image_keys:
+            # The image mask_mod forward, unsplit and split (FA4 auto-splits
+            # eager image chunks too); the combine keys are shared above.
+            max_splits = (
+                vllm_config.attention_config.flash_attn_max_num_splits_for_cuda_graph
+            )
+            keys += dispatch(
+                zip_inputs(dict(q_stage=1, is_static_persistent=True, variant="")),
+                num_splits=WarmupChoices(0, max(2, max_splits)),
+                mask=WarmupChoices("mm_prefix"),
+            )
+        return keys
 
     def compile(self, compile_key: CompileKey) -> None:
         if compile_key.mask == "mm_prefix":

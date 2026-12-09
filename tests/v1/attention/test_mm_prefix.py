@@ -687,6 +687,54 @@ def test_mm_prefix_kv_cache_path(head_size: int, batch_name: str):
     ), "test batch does not actually exercise the mm_prefix branch"
 
 
+def test_sm90_global_hd512_warmup_includes_image_keys(monkeypatch):
+    """SM90 global head_dim 512 layers take the hd512 causal keys first; an image
+    model also needs its mask_mod forward, unsplit and split (FA4 auto-splits
+    eager image chunks), whatever the FA3 graph split cap."""
+    from types import SimpleNamespace
+
+    from vllm.platforms.interface import DeviceCapability
+    from vllm.v1.attention.backends.flash_attn import _FA4_DENSE_ATTENTION_KERNEL
+    from vllm.v1.kv_cache_interface import AttentionSpec, get_kv_quant_mode
+
+    monkeypatch.setattr(
+        current_platform,
+        "get_device_capability",
+        lambda device_id=0: DeviceCapability(9, 0),
+    )
+    vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        attention_config=SimpleNamespace(flash_attn_max_num_splits_for_cuda_graph=1),
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=SimpleNamespace(has_full_cudagraphs=lambda: False)
+        ),
+        model_config=SimpleNamespace(
+            dtype=torch.bfloat16,
+            max_model_len=8192,
+            rswa_window=None,
+            hf_text_config=SimpleNamespace(attn_logit_softcapping=None),
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=256),
+    )
+    spec = AttentionSpec(
+        block_size=64,
+        num_kv_heads=2,
+        head_size=512,
+        dtype=torch.bfloat16,
+        kv_quant_mode=get_kv_quant_mode("auto"),
+    )
+    keys = _FA4_DENSE_ATTENTION_KERNEL.get_warmup_keys(
+        vllm_config=vllm_config,
+        kv_cache_spec=spec,
+        num_qo_heads=16,
+        window_size=(-1, -1),
+        mm_prefix=True,
+    )
+    assert {k.num_splits for k in keys if k.mask == "causal"} == {1, 32, 64, 128, 256}
+    image_splits = {k.num_splits for k in keys if k.mask == "mm_prefix"}
+    assert 0 in image_splits and any(n > 1 for n in image_splits)
+
+
 @pytest.mark.parametrize(
     "query_len,seq_len,spans,expected,unclamped_expected",
     [
