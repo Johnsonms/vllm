@@ -369,7 +369,13 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
                     dict(q_stage=2, is_static_persistent=False),
                 ]
         groups = [(unsplit_rows, 0)]
-        if full_graphs:
+        if capability is not None and capability.major in (10, 11):
+            # FA4-only groups leave the split request at auto (0), so FA4 may
+            # split an image batch in eager decode too (long cached context, few
+            # Q tiles). The forward specializes only on split on / off, so any
+            # count above one warms it, whatever the FA3 graph cap says.
+            groups.append((split_rows, max(2, max_splits)))
+        elif full_graphs:
             groups.append((split_rows, max_splits))
         keys: list[FA4DenseAttentionKernel.CompileKey] = []
         for rows, num_splits in groups:
