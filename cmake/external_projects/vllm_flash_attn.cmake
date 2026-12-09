@@ -38,8 +38,10 @@ if(VLLM_FLASH_ATTN_SRC_DIR)
 else()
   FetchContent_Declare(
           vllm-flash-attn
-          GIT_REPOSITORY https://github.com/vllm-project/flash-attention.git
-          GIT_TAG 8bfb5666d31549b235ff0889d7ae65e64cc514fc
+          # vllm-project/flash-attention main + Dao-AILab fa4-v4.0.0.beta42 (FA4),
+          # branch kopt/faup1209-vllmfa-b42. Validation candidate only.
+          GIT_REPOSITORY https://github.com/Johnsonms/flash-attention.git
+          GIT_TAG 7497e7d91090a35323707af7a9f21307575bc32f
           GIT_PROGRESS TRUE
           # Don't share the vllm-flash-attn build between build types
           BINARY_DIR ${CMAKE_BINARY_DIR}/vllm-flash-attn
