@@ -447,9 +447,14 @@ PAGED_MM_RANGES = {
 }
 # (seq_lens, query_lens, mm ranges, sliding window). "long_prefix": a 65-token
 # image chunk on an 8K cached prefix of a global layer, which FA4 auto-splits.
+# The image chunks after a prefix hit pack (8 query heads per KV head) into one
+# 128-row Q tile and into two; on SM10x they select one and two Q stages with
+# static persistence, and "mixed" (96 query tokens) two Q stages without it.
 PAGED_BATCHES = {
     "mixed": (PAGED_SEQ_LENS, PAGED_QUERY_LENS, PAGED_MM_RANGES, SLIDING_WINDOW),
     "long_prefix": ([8257], [65], {0: [(8200, 8256)]}, None),
+    "one_tile_chunk": ([300], [12], {0: [(250, 299)]}, SLIDING_WINDOW),
+    "two_tile_chunk": ([300], [24], {0: [(250, 299)]}, SLIDING_WINDOW),
 }
 
 
