@@ -340,8 +340,7 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
         num_qo_heads: int,
         window_size: tuple[int, int],
     ) -> list[CompileKey]:
-        """Image batches compile the mm_prefix mask_mod unsplit and, under
-        full graphs (at most max_cudagraph_capture_size tokens), split. On
+        """Image batches compile the mm_prefix mask_mod unsplit and split. On
         SM10x FA4 takes two Q stages once the packed query exceeds one tile
         (below head_dim 256), keeps static persistence only while the packed
         query fits the Q stages, and never with split KV: warm exactly the
@@ -356,9 +355,6 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
             return []
         max_splits = (
             vllm_config.attention_config.flash_attn_max_num_splits_for_cuda_graph
-        )
-        full_graphs = (
-            vllm_config.compilation_config.cudagraph_mode.has_full_cudagraphs()
         )
         capability = current_platform.get_device_capability()
         unsplit_rows: list[dict[str, Any]] = [
@@ -383,9 +379,11 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
                     dict(q_stage=1, is_static_persistent=False),
                     dict(q_stage=2, is_static_persistent=False),
                 ]
-        groups = [(unsplit_rows, 0)]
-        if full_graphs:
-            groups.append((split_rows, max_splits))
+        # FA4-only groups leave the split request at auto (0), so FA4 may split
+        # an image batch in eager decode too (long cached context, few Q tiles),
+        # not only under full graphs. The forward specializes only on split on /
+        # off, so any count above one warms it, whatever the FA3 graph cap says.
+        groups = [(unsplit_rows, 0), (split_rows, max(2, max_splits))]
         keys: list[FA4DenseAttentionKernel.CompileKey] = []
         for rows, num_splits in groups:
             keys += self._mm_prefix_dispatch_keys(
