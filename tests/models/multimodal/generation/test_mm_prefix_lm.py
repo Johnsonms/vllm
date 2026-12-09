@@ -101,6 +101,17 @@ def _get_vllm_prefill_hidden(
         return vllm_model.apply_model(_get_prefill_hidden)[0]
 
 
+def _fa4_supported() -> bool:
+    from vllm.v1.attention.backends.fa_utils import is_fa_version_supported
+
+    return is_fa_version_supported(4)
+
+
+# The Gemma-3 default switches to FLASH_ATTN + FA4 here.
+FA4_DEFAULT_PLATFORM = current_platform.is_device_capability(90) and _fa4_supported()
+FA4 = {"backend": "FLASH_ATTN", "flash_attn_version": 4}
+
+
 @pytest.mark.core_model
 @pytest.mark.skipif(
     current_platform.is_rocm(), reason="ROCm attention has accuracy issue for this test"
@@ -111,10 +122,9 @@ def _get_vllm_prefill_hidden(
         None,
         {"backend": "FLASHINFER"},
         pytest.param(
-            {"backend": "FLASH_ATTN", "flash_attn_version": 4},
+            FA4,
             marks=pytest.mark.skipif(
-                not current_platform.is_device_capability(90),
-                reason="SM90 Gemma-3 default with CUDA graphs",
+                not FA4_DEFAULT_PLATFORM, reason="SM90 with FA4 installed"
             ),
         ),
     ],
@@ -165,17 +175,8 @@ def test_mm_prefix_lm_e2e(
     )
 
 
-def _fa4_supported() -> bool:
-    from vllm.v1.attention.backends.fa_utils import is_fa_version_supported
-
-    return is_fa_version_supported(4)
-
-
 @pytest.mark.core_model
-@pytest.mark.skipif(
-    not current_platform.is_device_capability(90) or not _fa4_supported(),
-    reason="SM90 default with FA4 installed",
-)
+@pytest.mark.skipif(not FA4_DEFAULT_PLATFORM, reason="SM90 with FA4 installed")
 @pytest.mark.parametrize("case", ["default", "eager", "spec_decode", "float32", "dcp"])
 def test_gemma3_sm90_default_keeps_full_decode_graphs(case: str):
     """The SM90 image-mask composite cannot capture full graphs with Gemma-3's
