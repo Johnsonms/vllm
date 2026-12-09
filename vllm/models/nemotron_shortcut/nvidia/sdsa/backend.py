@@ -844,7 +844,10 @@ class SdsaAttentionImpl(AttentionImpl):
         from flashinfer.token_sparse import token_sparse_kv_indices
 
         from vllm.models.nemotron_shortcut.nvidia.sdsa.mask import sdsa_mask_mod
-        from vllm.vllm_flash_attn.cute.interface import _flash_attn_fwd
+        from vllm.vllm_flash_attn.cute.interface import (
+            TensorwiseScales,
+            _flash_attn_fwd,
+        )
 
         # Requested before the profiling run returns, so their memory is counted.
         manager = current_workspace_manager()
@@ -986,7 +989,7 @@ class SdsaAttentionImpl(AttentionImpl):
                 page_table=page_table,
                 seqused_k=lengths,
                 softmax_scale=bmm1_scale,
-                v_descale=v_descale,
+                scales=TensorwiseScales(v=v_descale),
                 out=out,
                 **kwargs,
             )
