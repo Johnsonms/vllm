@@ -745,6 +745,19 @@ def test_sm10x_mm_prefix_warmup_covers_q_stages(monkeypatch, head_size, expected
     )
     assert all(k.mask == "mm_prefix" for k in keys)
     assert {(k.q_stage, k.is_static_persistent, k.num_splits) for k in keys} == expected
+    # Split keys are warmed without full graphs and with a graph split cap of 1 too:
+    # FA4 auto-splits eager image batches. The count is only a representative.
+    vllm_config.compilation_config.cudagraph_mode.has_full_cudagraphs = lambda: False
+    vllm_config.attention_config.flash_attn_max_num_splits_for_cuda_graph = 1
+    keys = _FA4_DENSE_ATTENTION_KERNEL._mm_prefix_warmup_keys(
+        vllm_config=vllm_config,
+        kv_cache_spec=spec,
+        num_qo_heads=16,
+        window_size=(1023, 0),
+    )
+    assert {
+        (k.q_stage, k.is_static_persistent, min(k.num_splits, 2)) for k in keys
+    } == {(q, p, min(n, 2)) for q, p, n in expected}
 
 
 @pytest.mark.parametrize(
