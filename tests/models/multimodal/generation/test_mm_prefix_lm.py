@@ -13,6 +13,7 @@ from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 
 from ....conftest import HfRunner, ImageTestAssets, VllmRunner
 from ....utils import multi_gpu_test
+from ...utils import check_logprobs_close
 from .vlm_utils import model_utils
 
 MODEL = "google/gemma-3-4b-it"
@@ -224,6 +225,66 @@ def test_gemma3_sm90_default_keeps_full_decode_graphs(case: str):
         assert attention_config.backend == AttentionBackendEnum.FLASH_ATTN
         assert attention_config.flash_attn_version == 4
         assert config.compilation_config.cudagraph_mode.has_full_cudagraphs()
+
+
+def _full_cudagraphs(worker) -> bool:
+    return worker.vllm_config.compilation_config.cudagraph_mode.has_full_cudagraphs()
+
+
+@pytest.mark.core_model
+@pytest.mark.skipif(not FA4_DEFAULT_PLATFORM, reason="SM90 with FA4 installed")
+def test_gemma3_default_full_decode_graphs_match_piecewise(
+    vllm_runner: type[VllmRunner],
+    image_assets: ImageTestAssets,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """By default, image prompts prefill on FA4 with the image mask outside
+    graphs and decode replays full graphs captured without it. Greedy output
+    must match FA4 with attention outside the graphs (PIECEWISE), also when a
+    repeated prompt hits the prefix cache and only its last token is
+    recomputed inside a graph."""
+    # collective_rpc sends a function.
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    prompts = [PROMPT] * len(image_assets)
+    images = [asset.pil_image for asset in image_assets]
+    piecewise = {
+        "attention_config": FA4,
+        "compilation_config": {
+            "cudagraph_mode": "PIECEWISE",
+            "cudagraph_capture_sizes": [4],
+        },
+    }
+    outputs = {}
+    for name, kwargs in (("piecewise", piecewise), ("default", {})):
+        with vllm_runner(
+            MODEL,
+            max_model_len=4096,
+            max_num_seqs=2,
+            # The default block size: the runner's 16 rules out the composites.
+            block_size=None,
+            limit_mm_per_prompt={"image": 1},
+            **kwargs,
+        ) as vllm_model:
+            full_graphs = vllm_model.collective_rpc(_full_cudagraphs)
+            assert full_graphs == [name == "default"]
+            config = vllm_model.get_llm().llm_engine.vllm_config
+            assert config.attention_config.flash_attn_version == 4
+            # The second pass hits the prefix cache.
+            outputs[name] = [
+                vllm_model.generate_greedy_logprobs(
+                    prompts, max_tokens=16, num_logprobs=5, images=images
+                )
+                for _ in range(2)
+            ]
+    for piecewise_output, default_output in zip(
+        outputs["piecewise"], outputs["default"]
+    ):
+        check_logprobs_close(
+            outputs_0_lst=piecewise_output,
+            outputs_1_lst=default_output,
+            name_0="piecewise",
+            name_1="full_graphs",
+        )
 
 
 @pytest.mark.core_model
