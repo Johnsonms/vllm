@@ -263,17 +263,16 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
             if doc_segments:
                 masks = WarmupChoices("causal", "noncausal", "dynamic")
         elif major == 9 and mm_prefix:
-            # Image batches compile the mm_prefix mask_mod unsplit and, under
-            # full graphs (at most max_cudagraph_capture_size tokens), split.
+            # Image batches compile the mm_prefix mask_mod unsplit and split. The
+            # FA4 group leaves the split request at auto (0), so FA4 may split an
+            # image chunk on a long cached prefix in eager decode too, not only
+            # under full graphs. The forward specializes only on split on / off,
+            # so any count above one warms it, whatever the FA3 graph cap says.
             q_tiles = zip_inputs(dict(q_stage=1, is_static_persistent=True, variant=""))
             max_splits = (
                 vllm_config.attention_config.flash_attn_max_num_splits_for_cuda_graph
             )
-            split_counts = (
-                WarmupChoices(0, max_splits)
-                if vllm_config.compilation_config.cudagraph_mode.has_full_cudagraphs()
-                else WarmupChoices(0)
-            )
+            split_counts = WarmupChoices(0, max(2, max_splits))
             masks = WarmupChoices("mm_prefix")
         else:
             return []

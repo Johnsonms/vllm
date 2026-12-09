@@ -443,6 +443,12 @@ PAGED_MM_RANGES = {
     2: [(0, 63), (80, 143)],
     3: [(1, 64)],
 }
+# (seq_lens, query_lens, mm ranges, sliding window). "long_prefix": a 65-token
+# image chunk on an 8K cached prefix of a global layer, which FA4 auto-splits.
+PAGED_BATCHES = {
+    "mixed": (PAGED_SEQ_LENS, PAGED_QUERY_LENS, PAGED_MM_RANGES, SLIDING_WINDOW),
+    "long_prefix": ([8257], [65], {0: [(8200, 8256)]}, None),
+}
 
 
 def _enable_mm_prefix(vllm_config):
@@ -527,7 +533,8 @@ def test_full_graphs_limited_to_single_token_decode_with_image_masks():
         pytest.param(512, id="global_512"),
     ],
 )
-def test_mm_prefix_kv_cache_path(head_size: int):
+@pytest.mark.parametrize("batch_name", list(PAGED_BATCHES))
+def test_mm_prefix_kv_cache_path(head_size: int, batch_name: str):
     """FA4 + mask_mod + block_table matches a dense reference.
 
     Blackwell FA4 rejects 512 via TMEM, so that case runs on H100 only.
@@ -539,15 +546,20 @@ def test_mm_prefix_kv_cache_path(head_size: int):
     mask_mod and clears FA's built-in window at forward time.
     """
     torch.manual_seed(0)
+    seq_lens, query_lens, mm_ranges, window = PAGED_BATCHES[batch_name]
     vllm_config = _enable_mm_prefix(
         create_vllm_config(
             model_name=MODEL,
-            max_model_len=max(PAGED_SEQ_LENS),
+            max_model_len=max(seq_lens),
             block_size=BLOCK_SIZE,
             num_gpu_blocks=2048,
         )
     )
     assert vllm_config.model_config.is_mm_prefix_lm
+    if batch_name == "long_prefix":
+        # The FA3 graph split cap must not decide FA4's split warmup: FA4 still
+        # auto-splits this eager image chunk.
+        vllm_config.attention_config.flash_attn_max_num_splits_for_cuda_graph = 1
 
     mc = vllm_config.model_config
     # Keep every get_head_size() reader (builder helpers, etc.) on the same dim.
@@ -564,7 +576,7 @@ def test_mm_prefix_kv_cache_path(head_size: int):
     scale = head_size**-0.5
 
     batch = BatchSpec(
-        seq_lens=PAGED_SEQ_LENS, query_lens=PAGED_QUERY_LENS, name="mm_prefix_mixed"
+        seq_lens=seq_lens, query_lens=query_lens, name=f"mm_prefix_{batch_name}"
     )
     kv_cache_spec = AttentionSpec(
         block_size=BLOCK_SIZE,
@@ -574,10 +586,10 @@ def test_mm_prefix_kv_cache_path(head_size: int):
         kv_quant_mode=get_kv_quant_mode(vllm_config.cache_config.cache_dtype),
     )
     common = create_common_attn_metadata(batch, BLOCK_SIZE, DEVICE)
-    common.mm_req_doc_ranges = PAGED_MM_RANGES
+    common.mm_req_doc_ranges = mm_ranges
 
     qs, new_ks, new_vs, k_fulls, v_fulls, k_ctxs, v_ctxs = [], [], [], [], [], [], []
-    for q_len, s_len in zip(PAGED_QUERY_LENS, PAGED_SEQ_LENS):
+    for q_len, s_len in zip(query_lens, seq_lens):
         ctx = s_len - q_len
         shape = (num_kv_heads, head_size)
         qs.append(torch.randn(q_len, num_heads, head_size, dtype=DTYPE, device=DEVICE))
@@ -625,7 +637,7 @@ def test_mm_prefix_kv_cache_path(head_size: int):
             scale=scale,
             num_kv_heads=num_kv_heads,
             alibi_slopes=None,
-            sliding_window=SLIDING_WINDOW,
+            sliding_window=window,
             kv_cache_dtype="auto",
         )
         assert impl.vllm_flash_attn_version == 4, (
@@ -661,16 +673,18 @@ def test_mm_prefix_kv_cache_path(head_size: int):
         if warmed is not None:
             assert set(fwd.compile_cache.cache) == warmed
 
-    ref_args = (query, k_fulls, v_fulls, PAGED_QUERY_LENS, PAGED_SEQ_LENS)
-    expected = _dense_reference(*ref_args, PAGED_MM_RANGES, SLIDING_WINDOW, scale)
+    ref_args = (query, k_fulls, v_fulls, query_lens, seq_lens)
+    expected = _dense_reference(*ref_args, mm_ranges, window, scale)
     torch.testing.assert_close(actual.float(), expected, atol=2e-2, rtol=2e-2)
 
     # Without this the assertion above would also pass if the mask_mod were
     # silently dropped, since the batch would then be plain causal + window.
-    causal_only = _dense_reference(*ref_args, {}, SLIDING_WINDOW, scale)
-    assert not torch.allclose(expected, causal_only, atol=2e-2, rtol=2e-2), (
-        "test batch does not actually exercise the mm_prefix branch"
-    )
+    # The long-prefix batch checks kernel coverage (FA4 splits it); 64 image keys
+    # against an 8K context barely move the output, so it skips this check.
+    causal_only = _dense_reference(*ref_args, {}, window, scale)
+    assert batch_name == "long_prefix" or not torch.allclose(
+        expected, causal_only, atol=2e-2, rtol=2e-2
+    ), "test batch does not actually exercise the mm_prefix branch"
 
 
 @pytest.mark.parametrize(
