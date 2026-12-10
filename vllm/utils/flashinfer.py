@@ -1278,8 +1278,42 @@ if has_flashinfer():
         "flashinfer_mxfp8_quantize_8x4", _flashinfer_mxfp8_quantize_8x4
     )
 
-    # (K, N) of the MXFP8 GEMMs whose cutedsl_low_latency backend was autotuned.
-    _mxfp8_low_latency_tuned: set[tuple[int, int]] = set()
+    # (M, K, N, out dtype, device) -> whether FlashInfer's autotuner has a
+    # cutedsl_low_latency entry for it.
+    _mxfp8_low_latency_entries: dict[tuple, bool] = {}
+
+    def _mxfp8_low_latency_tuned(A, B, A_scale, B_scale, out_dtype) -> bool:
+        key = (*A.shape, B.shape[1], out_dtype, A.device)
+        if (tuned := _mxfp8_low_latency_entries.get(key)) is None:
+            # FlashInfer has no public per-backend lookup. Searches every source:
+            # this process, a loaded cache file and the managed store.
+            try:
+                from flashinfer.autotuner import AutoTuner
+                from flashinfer.gemm import gemm_base as fi
+
+                major, minor = torch.cuda.get_device_capability(A.device)
+                m, n = A.shape[0], B.shape[1]
+                out = A.new_empty(1, n, dtype=out_dtype).expand(m, n)
+                ws = fi._get_stream_cache_buf(
+                    "mm_mxfp8_workspace", fi.DEFAULT_WORKSPACE_SIZE, A.device
+                )
+                inputs = [A, B, A_scale, B_scale, out_dtype, out, ws]
+                tuner = AutoTuner.get()
+                tuned = tuner.search_cache(
+                    "mxfp8_gemm",
+                    [
+                        fi._cutedsl_low_latency_blockscaled_gemm_runner(
+                            10 * major + minor, True
+                        )
+                    ],
+                    tuner._get_input_sizes(inputs),
+                    fi._MM_MXFP8_CUTE_DSL_TUNING_CONFIG,
+                    inputs,
+                )[0]
+            except Exception:
+                tuned = False
+            _mxfp8_low_latency_entries[key] = tuned
+        return tuned
 
     def _mm_mxfp8(
         A: torch.Tensor,
@@ -1296,28 +1330,22 @@ if has_flashinfer():
         m, k = A.shape
         if low_latency_small_m and k >= 2048 and k % 128 == 0 and A.is_contiguous():
             assert not use_8x4_sf_layout, "low latency takes 128x4 scales"
-            shape = (k, B.shape[1])
-            if 0 < m <= 8 and shape in _mxfp8_low_latency_tuned:
+            if m <= 8:
                 # Untuned, the low-latency backend is slower than cute-dsl.
-                backend = "cutedsl_low_latency"
-            elif (
-                m > 8
-                and shape not in _mxfp8_low_latency_tuned
-                and is_flashinfer_autotuning()
-                and "mxfp8_gemm" not in (envs.VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS or ())
+                if m and _mxfp8_low_latency_tuned(A, B, A_scale, B_scale, out_dtype):
+                    backend = "cutedsl_low_latency"
+            elif is_flashinfer_autotuning() and "mxfp8_gemm" not in (
+                envs.VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS or ()
             ):
                 # Warm-up tunes at large M only: tune the small-M backend as well,
                 # on its own buckets. A 128x4-swizzled scale holds 128-row tiles.
-                with autotune(tuning_buckets=(1, 2, 4, 8)):
-                    mm_mxfp8_(
-                        A[:8],
-                        B,
-                        A_scale[: 128 * cdiv(k // 32, 4) * 4],
-                        B_scale,
-                        out_dtype=out_dtype,
-                        backend="cutedsl_low_latency",
-                    )
-                _mxfp8_low_latency_tuned.add(shape)
+                small = (A[:8], B, A_scale[: 128 * cdiv(k // 32, 4) * 4], B_scale)
+                if not _mxfp8_low_latency_tuned(*small, out_dtype):
+                    with autotune(tuning_buckets=(1, 2, 4, 8)):
+                        mm_mxfp8_(
+                            *small, out_dtype=out_dtype, backend="cutedsl_low_latency"
+                        )
+                    _mxfp8_low_latency_entries.clear()
         return mm_mxfp8_(
             A,
             B,

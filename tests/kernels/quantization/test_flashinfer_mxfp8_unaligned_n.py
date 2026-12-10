@@ -96,9 +96,12 @@ def test_selected_mxfp8_linear_numerics(m: int, n: int) -> None:
 
 
 def _record_mm_mxfp8_backends(monkeypatch) -> list[tuple[str, int]]:
-    """Patch flashinfer.mm_mxfp8 to record (backend, M) of each call."""
+    """Start untuned and patch flashinfer.mm_mxfp8 to record (backend, M)."""
     import flashinfer
+    from flashinfer.autotuner import AutoTuner
 
+    AutoTuner.get().clear_cache()
+    monkeypatch.setattr(vllm_flashinfer, "_mxfp8_low_latency_entries", {})
     calls: list[tuple[str, int]] = []
     mm_mxfp8 = flashinfer.mm_mxfp8
 
@@ -107,7 +110,6 @@ def _record_mm_mxfp8_backends(monkeypatch) -> list[tuple[str, int]]:
         return mm_mxfp8(a, *args, backend=backend, **kwargs)
 
     monkeypatch.setattr(flashinfer, "mm_mxfp8", recording_mm_mxfp8)
-    monkeypatch.setattr(vllm_flashinfer, "_mxfp8_low_latency_tuned", set())
     return calls
 
 
@@ -128,9 +130,12 @@ def _mxfp8_operands(m: int, n: int, k: int):
     return (a, b.t(), a_scale, b_scale), reference
 
 
-def _mm_mxfp8_op(operands) -> torch.Tensor:
+def _mm_mxfp8_op(operands, out_dtype=torch.bfloat16, low_latency_small_m=True):
     return torch.ops.vllm.mm_mxfp8(
-        *operands, torch.bfloat16, backend="cute-dsl", low_latency_small_m=True
+        *operands,
+        out_dtype,
+        backend="cute-dsl",
+        low_latency_small_m=low_latency_small_m,
     )
 
 
@@ -139,43 +144,100 @@ def _check_close(output: torch.Tensor, reference: torch.Tensor) -> None:
     assert error / reference.pow(2).mean().sqrt() < 1e-2
 
 
+def _warmup_tune(k: int, out_dtype: torch.dtype, m: int = 16) -> torch.Tensor:
+    """Autotune the op at M = m, as vLLM's warm-up does."""
+    operands, _ = _mxfp8_operands(m, 1024, k)
+    with vllm_flashinfer.autotune(True, tuning_buckets=(m,)):
+        return _mm_mxfp8_op(operands, out_dtype)
+
+
 @pytest.mark.skipif(not has_flashinfer_cutedsl(), reason="requires FlashInfer CuTe-DSL")
 @pytest.mark.parametrize(
-    "m,k,tuned,backend",
+    "m,k,backend",
     [
-        (1, 2048, True, "cutedsl_low_latency"),
-        (8, 4096, True, "cutedsl_low_latency"),
-        (16, 2048, True, "cute-dsl"),
-        (1, 512, True, "cute-dsl"),
-        (1, 2048, False, "cute-dsl"),  # never tuned: keep cute-dsl
+        (1, 2048, "cutedsl_low_latency"),
+        (8, 4096, "cutedsl_low_latency"),
+        (1, 512, "cute-dsl"),
     ],
 )
+@pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float16])
 @torch.inference_mode()
 def test_mm_mxfp8_low_latency_small_m(
-    m: int, k: int, tuned: bool, backend: str, monkeypatch
+    m: int, k: int, backend: str, out_dtype: torch.dtype, monkeypatch
 ) -> None:
-    """M <= 8, K >= 2048 runs the low-latency GEMM once it is tuned."""
+    """M <= 8, K >= 2048 runs the low-latency GEMM only once the tuner has it."""
     calls = _record_mm_mxfp8_backends(monkeypatch)
-    if tuned:
-        vllm_flashinfer._mxfp8_low_latency_tuned.add((k, 1024))
     operands, reference = _mxfp8_operands(m, 1024, k)
-    _check_close(_mm_mxfp8_op(operands), reference)
+    untuned = _mm_mxfp8_op(operands, out_dtype)
+    torch.testing.assert_close(
+        untuned, _mm_mxfp8_op(operands, out_dtype, False), rtol=0, atol=0
+    )
+    _warmup_tune(k, out_dtype)
+    calls.clear()
+    _check_close(_mm_mxfp8_op(operands, out_dtype), reference)
     assert calls == [(backend, m)]
+    # Tuned for this out dtype only.
+    calls.clear()
+    other = torch.float16 if out_dtype == torch.bfloat16 else torch.bfloat16
+    _mm_mxfp8_op(operands, other)
+    assert calls == [("cute-dsl", m)]
 
 
 @pytest.mark.skipif(not has_flashinfer_cutedsl(), reason="requires FlashInfer CuTe-DSL")
 @pytest.mark.parametrize("m", [16, 256])
 @torch.inference_mode()
 def test_mm_mxfp8_low_latency_warmup_tuning(m: int, monkeypatch) -> None:
-    """Autotuning at M > 8 also tunes the low-latency GEMM on 8 rows."""
+    """Autotuning at M > 8 also tunes the low-latency GEMM for M = 1, 2, 4, 8,
+    and returns what the op returns without the low-latency option."""
     calls = _record_mm_mxfp8_backends(monkeypatch)
-    operands, reference = _mxfp8_operands(m, 1024, 2048)
-    with vllm_flashinfer.autotune(True, tuning_buckets=(m,)):
-        output = _mm_mxfp8_op(operands)
+    output = _warmup_tune(2048, torch.bfloat16, m)
     assert calls == [("cutedsl_low_latency", 8), ("cute-dsl", m)]
+    operands, reference = _mxfp8_operands(m, 1024, 2048)
     _check_close(output, reference)
+    torch.testing.assert_close(
+        _mm_mxfp8_op(operands, low_latency_small_m=False), output, rtol=0, atol=0
+    )
     calls.clear()
-    torch.testing.assert_close(_mm_mxfp8_op(operands), output, rtol=0, atol=0)
-    small_operands, small_reference = _mxfp8_operands(1, 1024, 2048)
-    _check_close(_mm_mxfp8_op(small_operands), small_reference)
-    assert calls == [("cute-dsl", m), ("cutedsl_low_latency", 1)]
+    for small_m in (1, 2, 4, 8):
+        _mm_mxfp8_op(_mxfp8_operands(small_m, 1024, 2048)[0])
+    assert calls == [("cutedsl_low_latency", s) for s in (1, 2, 4, 8)]
+
+
+@pytest.mark.skipif(not has_flashinfer_cutedsl(), reason="requires FlashInfer CuTe-DSL")
+@torch.inference_mode()
+def test_mm_mxfp8_low_latency_cache_reload(tmp_path, monkeypatch) -> None:
+    """A reloaded autotune cache file (vLLM's legacy cache hit, no warm-up
+    forward) selects the low-latency GEMM, also in a captured CUDA graph."""
+    from flashinfer.autotuner import AutoTuner
+
+    calls = _record_mm_mxfp8_backends(monkeypatch)
+    _warmup_tune(2048, torch.bfloat16)
+    tuner = AutoTuner.get()
+    tuner.save_configs(str(tmp_path / "cache.json"))
+    tuner.clear_cache()
+    vllm_flashinfer._mxfp8_low_latency_entries.clear()
+    assert tuner.load_configs(str(tmp_path / "cache.json"))
+    operands, reference = _mxfp8_operands(1, 1024, 2048)
+    _mm_mxfp8_op(operands)
+    calls.clear()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        output = _mm_mxfp8_op(operands)
+    graph.replay()
+    _check_close(output, reference)
+    assert calls == [("cutedsl_low_latency", 1)]
+
+
+@pytest.mark.skipif(not has_flashinfer_cutedsl(), reason="requires FlashInfer CuTe-DSL")
+@torch.inference_mode()
+def test_mm_mxfp8_low_latency_lookup_unavailable(monkeypatch) -> None:
+    """Without FlashInfer's private lookup names the op keeps cute-dsl."""
+    from flashinfer.gemm import gemm_base
+
+    calls = _record_mm_mxfp8_backends(monkeypatch)
+    _warmup_tune(2048, torch.bfloat16)
+    vllm_flashinfer._mxfp8_low_latency_entries.clear()
+    monkeypatch.delattr(gemm_base, "_cutedsl_low_latency_blockscaled_gemm_runner")
+    calls.clear()
+    _mm_mxfp8_op(_mxfp8_operands(1, 1024, 2048)[0])
+    assert calls == [("cute-dsl", 1)]
