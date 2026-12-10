@@ -4,6 +4,7 @@
 import pytest
 import torch
 
+import vllm.utils.flashinfer as vllm_flashinfer
 from vllm.model_executor.kernels.linear import (
     FlashInferCutedslMxfp8LinearKernel,
     FlashInferCutlassMxfp8LinearKernel,
@@ -94,18 +95,87 @@ def test_selected_mxfp8_linear_numerics(m: int, n: int) -> None:
     _check_linear_numerics(init_mxfp8_linear_kernel(weight_shape=(n, 256)), m)
 
 
-@pytest.mark.skipif(not has_flashinfer_cutedsl(), reason="requires FlashInfer CuTe-DSL")
-@pytest.mark.parametrize("m,k", [(1, 2048), (8, 4096), (16, 2048), (1, 512)])
-@torch.inference_mode()
-def test_cutedsl_mxfp8_linear_low_latency_small_m(m: int, k: int) -> None:
-    """M <= 8 with K >= 2048 runs FlashInfer's low-latency GEMM, else cute-dsl."""
-    kernel = FlashInferCutedslMxfp8LinearKernel(
-        Mxfp8LinearLayerConfig(weight_shape=(1024, k))
+def _record_mm_mxfp8_backends(monkeypatch) -> list[tuple[str, int]]:
+    """Patch flashinfer.mm_mxfp8 to record (backend, M) of each call."""
+    import flashinfer
+
+    calls: list[tuple[str, int]] = []
+    mm_mxfp8 = flashinfer.mm_mxfp8
+
+    def recording_mm_mxfp8(a, *args, backend, **kwargs):
+        calls.append((backend, a.shape[0]))
+        return mm_mxfp8(a, *args, backend=backend, **kwargs)
+
+    monkeypatch.setattr(flashinfer, "mm_mxfp8", recording_mm_mxfp8)
+    monkeypatch.setattr(vllm_flashinfer, "_mxfp8_low_latency_tuned", set())
+    return calls
+
+
+def _mxfp8_operands(m: int, n: int, k: int):
+    torch.manual_seed(0)
+    x = torch.randn((m, k), dtype=torch.bfloat16, device="cuda")
+    w = torch.randn((n, k), dtype=torch.bfloat16, device="cuda") * 0.05
+    a, a_scale = mxfp8_e4m3_quantize(x, is_sf_swizzled_layout=True)
+    b, b_scale = mxfp8_e4m3_quantize(w, is_sf_swizzled_layout=True)
+    a_ref, a_ref_scale = mxfp8_e4m3_quantize(x, is_sf_swizzled_layout=False)
+    b_ref, b_ref_scale = mxfp8_e4m3_quantize(w, is_sf_swizzled_layout=False)
+    reference = (
+        dequant_mxfp8_to_bf16(a_ref, a_ref_scale.view(m, k // MXFP8_BLOCK_SIZE)).float()
+        @ dequant_mxfp8_to_bf16(b_ref, b_ref_scale.view(n, k // MXFP8_BLOCK_SIZE))
+        .float()
+        .t()
     )
-    with torch.profiler.profile(
-        activities=[torch.profiler.ProfilerActivity.CUDA]
-    ) as prof:
-        _check_linear_numerics(kernel, m)
-        torch.accelerator.synchronize()
-    ran_low_latency = any("low_latency" in e.name for e in prof.events())
-    assert ran_low_latency == (m <= 8 and k >= 2048)
+    return (a, b.t(), a_scale, b_scale), reference
+
+
+def _mm_mxfp8_op(operands) -> torch.Tensor:
+    return torch.ops.vllm.mm_mxfp8(
+        *operands, torch.bfloat16, backend="cute-dsl", low_latency_small_m=True
+    )
+
+
+def _check_close(output: torch.Tensor, reference: torch.Tensor) -> None:
+    error = (output.float() - reference).pow(2).mean().sqrt()
+    assert error / reference.pow(2).mean().sqrt() < 1e-2
+
+
+@pytest.mark.skipif(not has_flashinfer_cutedsl(), reason="requires FlashInfer CuTe-DSL")
+@pytest.mark.parametrize(
+    "m,k,tuned,backend",
+    [
+        (1, 2048, True, "cutedsl_low_latency"),
+        (8, 4096, True, "cutedsl_low_latency"),
+        (16, 2048, True, "cute-dsl"),
+        (1, 512, True, "cute-dsl"),
+        (1, 2048, False, "cute-dsl"),  # never tuned: keep cute-dsl
+    ],
+)
+@torch.inference_mode()
+def test_mm_mxfp8_low_latency_small_m(
+    m: int, k: int, tuned: bool, backend: str, monkeypatch
+) -> None:
+    """M <= 8, K >= 2048 runs the low-latency GEMM once it is tuned."""
+    calls = _record_mm_mxfp8_backends(monkeypatch)
+    if tuned:
+        vllm_flashinfer._mxfp8_low_latency_tuned.add((k, 1024))
+    operands, reference = _mxfp8_operands(m, 1024, k)
+    _check_close(_mm_mxfp8_op(operands), reference)
+    assert calls == [(backend, m)]
+
+
+@pytest.mark.skipif(not has_flashinfer_cutedsl(), reason="requires FlashInfer CuTe-DSL")
+@pytest.mark.parametrize("m", [16, 256])
+@torch.inference_mode()
+def test_mm_mxfp8_low_latency_warmup_tuning(m: int, monkeypatch) -> None:
+    """Autotuning at M > 8 also tunes the low-latency GEMM on 8 rows."""
+    calls = _record_mm_mxfp8_backends(monkeypatch)
+    operands, reference = _mxfp8_operands(m, 1024, 2048)
+    with vllm_flashinfer.autotune(True, tuning_buckets=(m,)):
+        output = _mm_mxfp8_op(operands)
+    assert calls == [("cutedsl_low_latency", 8), ("cute-dsl", m)]
+    _check_close(output, reference)
+    calls.clear()
+    torch.testing.assert_close(_mm_mxfp8_op(operands), output, rtol=0, atol=0)
+    small_operands, small_reference = _mxfp8_operands(1, 1024, 2048)
+    _check_close(_mm_mxfp8_op(small_operands), small_reference)
+    assert calls == [("cute-dsl", m), ("cutedsl_low_latency", 1)]

@@ -1278,6 +1278,9 @@ if has_flashinfer():
         "flashinfer_mxfp8_quantize_8x4", _flashinfer_mxfp8_quantize_8x4
     )
 
+    # (K, N) of the MXFP8 GEMMs whose cutedsl_low_latency backend was autotuned.
+    _mxfp8_low_latency_tuned: set[tuple[int, int]] = set()
+
     def _mm_mxfp8(
         A: torch.Tensor,
         B: torch.Tensor,
@@ -1292,9 +1295,17 @@ if has_flashinfer():
 
         m, k = A.shape
         if low_latency_small_m and k >= 2048 and k % 128 == 0 and A.is_contiguous():
-            if 0 < m <= 8:
+            assert not use_8x4_sf_layout, "low latency takes 128x4 scales"
+            shape = (k, B.shape[1])
+            if 0 < m <= 8 and shape in _mxfp8_low_latency_tuned:
+                # Untuned, the low-latency backend is slower than cute-dsl.
                 backend = "cutedsl_low_latency"
-            elif m > 8 and is_flashinfer_autotuning():
+            elif (
+                m > 8
+                and shape not in _mxfp8_low_latency_tuned
+                and is_flashinfer_autotuning()
+                and "mxfp8_gemm" not in (envs.VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS or ())
+            ):
                 # Warm-up tunes at large M only: tune the small-M backend as well,
                 # on its own buckets. A 128x4-swizzled scale holds 128-row tiles.
                 with autotune(tuning_buckets=(1, 2, 4, 8)):
@@ -1306,6 +1317,7 @@ if has_flashinfer():
                         out_dtype=out_dtype,
                         backend="cutedsl_low_latency",
                     )
+                _mxfp8_low_latency_tuned.add(shape)
         return mm_mxfp8_(
             A,
             B,
