@@ -234,6 +234,7 @@ class FlashInferCutedslMxfp8LinearKernel(Mxfp8LinearKernel):
             weight_scale,
             out_dtype=out_dtype,
             backend="cute-dsl",
+            low_latency_small_m=True,
         )
         if padded_n != N:
             output = output[:, :N].contiguous()

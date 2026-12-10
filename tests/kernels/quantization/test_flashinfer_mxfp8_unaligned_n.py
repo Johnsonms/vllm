@@ -92,3 +92,20 @@ def test_flashinfer_mxfp8_linear_numerics(
 @torch.inference_mode()
 def test_selected_mxfp8_linear_numerics(m: int, n: int) -> None:
     _check_linear_numerics(init_mxfp8_linear_kernel(weight_shape=(n, 256)), m)
+
+
+@pytest.mark.skipif(not has_flashinfer_cutedsl(), reason="requires FlashInfer CuTe-DSL")
+@pytest.mark.parametrize("m,k", [(1, 2048), (8, 4096), (16, 2048), (1, 512)])
+@torch.inference_mode()
+def test_cutedsl_mxfp8_linear_low_latency_small_m(m: int, k: int) -> None:
+    """M <= 8 with K >= 2048 runs FlashInfer's low-latency GEMM, else cute-dsl."""
+    kernel = FlashInferCutedslMxfp8LinearKernel(
+        Mxfp8LinearLayerConfig(weight_shape=(1024, k))
+    )
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.CUDA]
+    ) as prof:
+        _check_linear_numerics(kernel, m)
+        torch.accelerator.synchronize()
+    ran_low_latency = any("low_latency" in e.name for e in prof.events())
+    assert ran_low_latency == (m <= 8 and k >= 2048)
