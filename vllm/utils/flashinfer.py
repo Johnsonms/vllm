@@ -1286,9 +1286,26 @@ if has_flashinfer():
         out_dtype: torch.dtype,
         backend: str = "cutlass",
         use_8x4_sf_layout: bool = False,
+        low_latency_small_m: bool = False,
     ) -> torch.Tensor:
         from flashinfer import mm_mxfp8 as mm_mxfp8_
 
+        m, k = A.shape
+        if low_latency_small_m and k >= 2048 and k % 128 == 0 and A.is_contiguous():
+            if 0 < m <= 8:
+                backend = "cutedsl_low_latency"
+            elif m > 8 and is_flashinfer_autotuning():
+                # Warm-up tunes at large M only: tune the small-M backend as well,
+                # on its own buckets. A 128x4-swizzled scale holds 128-row tiles.
+                with autotune(tuning_buckets=(1, 2, 4, 8)):
+                    mm_mxfp8_(
+                        A[:8],
+                        B,
+                        A_scale[: 128 * cdiv(k // 32, 4) * 4],
+                        B_scale,
+                        out_dtype=out_dtype,
+                        backend="cutedsl_low_latency",
+                    )
         return mm_mxfp8_(
             A,
             B,
@@ -1308,6 +1325,7 @@ if has_flashinfer():
         out_dtype: torch.dtype,
         backend: str = "cutlass",
         use_8x4_sf_layout: bool = False,
+        low_latency_small_m: bool = False,
     ) -> torch.Tensor:
         # A is [m, k], B is [k, n] -> output [m, n]
         return torch.empty(A.shape[0], B.shape[1], dtype=out_dtype, device=A.device)
