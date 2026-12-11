@@ -102,3 +102,61 @@ def test_fa4_descale_layout(
             torch.testing.assert_close(actual, original, rtol=0, atol=0)
             if original.stride(1) == 1:
                 assert actual is original
+
+
+@pytest.mark.parametrize(
+    "window_size", [None, (-1, -1), (128, 0), (128, -1), (-1, 0), (-2, -3)]
+)
+def test_fa4_runtime_and_compile_only_send_the_same_window(
+    flash_attn_interface, monkeypatch, window_size
+):
+    """Warm-up compiles through the compile-only wrapper and serving runs through
+    the runtime one; both must hand FA4 the same window sides, or the warmed keys
+    miss. vLLM's negative sides mean unbounded and reach FA4 as None."""
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 0))
+    q = torch.empty(2, 4, 128, dtype=torch.bfloat16, device="cpu")
+    kv = torch.empty(2, 2, 128, dtype=torch.bfloat16, device="cpu")
+    fwd = Mock(return_value=(torch.empty_like(q), None, None, None, None))
+    cute_interface = ModuleType("vllm.vllm_flash_attn.cute.interface")
+    monkeypatch.setattr(cute_interface, "_flash_attn_fwd", fwd, raising=False)
+    monkeypatch.setattr(
+        cute_interface, "TensorwiseScales", _TensorwiseScales, raising=False
+    )
+    monkeypatch.setattr(
+        cute_interface,
+        "_make_compile_only_tensor_spec",
+        lambda shape, *args, **kwargs: None if shape is None else Mock(shape=shape),
+        raising=False,
+    )
+    monkeypatch.setitem(sys.modules, cute_interface.__name__, cute_interface)
+    cu_seqlens = torch.arange(3, dtype=torch.int32, device="cpu")
+
+    flash_attn_interface.flash_attn_varlen_func(
+        q,
+        kv,
+        kv,
+        max_seqlen_q=1,
+        cu_seqlens_q=cu_seqlens,
+        max_seqlen_k=1,
+        cu_seqlens_k=cu_seqlens,
+        window_size=window_size,
+        fa_version=4,
+    )
+    flash_attn_interface.compile_flash_attn_varlen_func_from_specs(
+        q_shape=tuple(q.shape),
+        k_shape=tuple(kv.shape),
+        v_shape=tuple(kv.shape),
+        q_dtype=q.dtype,
+        cu_seqlens_q_shape=(3,),
+        cu_seqlens_k_shape=(3,),
+        max_seqlen_q=1,
+        max_seqlen_k=1,
+        window_size=window_size,
+        fa_version=4,
+    )
+
+    assert fwd.call_count == 2
+    runtime, compile_only = (call.kwargs for call in fwd.call_args_list)
+    expected = tuple(None if side < 0 else side for side in (window_size or (-1, -1)))
+    for kwargs in (runtime, compile_only):
+        assert (kwargs["window_size_left"], kwargs["window_size_right"]) == expected
