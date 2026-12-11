@@ -100,6 +100,33 @@ FA4_DENSE_MAX_SEQLEN_K = 8192
 FA4_DENSE_LONG_SEQLEN_K = 16384
 
 
+def _hd512_combine_warmup_shapes(bucket_splits: int) -> list[tuple[int, int]]:
+    """(num_splits, decode rows) pairs reaching every SM90 head_dim 512 combine
+    key of the split counts in bucket_splits' log2 bucket (bucket_splits is a
+    power of two; the smallest bucket starts at 2 splits).
+
+    The combine keys on log2(num_splits) rounded up (at least 5 for head_dim
+    512), on the split class of _hd512_combine_split_class, and on
+    (k_block_size, split_groups), which narrow as the row-tile count shrinks.
+    Doubling the rows crosses every width threshold, which are a factor of two
+    apart; the last count is past the standard combine's for any SM count.
+    """
+    from vllm.vllm_flash_attn.cute.interface import (
+        _hd512_combine_split_class,
+        combine_kernel_geometry,
+    )
+
+    def bucket(n: int) -> int:
+        return combine_kernel_geometry(512, n, 32)[2]
+
+    reps: dict[int, int] = {}
+    for n in range(2, bucket_splits + 1):
+        if bucket(n) == bucket(bucket_splits):
+            reps.setdefault(_hd512_combine_split_class(n), n)
+    rows = [1 << i for i in range(11)]
+    return [(n, r) for n in sorted(reps.values()) for r in rows]
+
+
 class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"]):
     """Warm paged FA4 on Blackwell and Hopper, causal or with segment masks."""
 
@@ -378,27 +405,40 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
             from vllm.vllm_flash_attn.cute.interface import _flash_attn_fwd_combine
 
             # FA4's forward compile-only entry returns before its transitive
-            # SplitKV combine. Call the native combine entry in FakeTensorMode:
-            # it populates the native cache without launching the kernel. The
-            # combine keys on the layer's query heads.
+            # SplitKV combine, so warm the combine with its native entry in
+            # FakeTensorMode (it populates the cache without launching). Use the
+            # arguments of the SM90 head_dim 512 forward: hd512_combine=True and
+            # the host max_seqlen_q, under which the key follows the split count
+            # (its log2 bucket and split class) and the row count (k_block_size
+            # and split groups). The combine keys on the layer's query heads.
             num_heads = compile_key.num_qo_heads
             with FakeTensorMode():
-                _flash_attn_fwd_combine(
-                    torch.empty(
-                        (compile_key.num_splits, 2, num_heads, 512),
-                        dtype=torch.float32,
-                        device="cuda",
-                    ),
-                    torch.empty(
-                        (compile_key.num_splits, 2, num_heads),
-                        dtype=torch.float32,
-                        device="cuda",
-                    ),
-                    torch.empty(
-                        (2, num_heads, 512), dtype=compile_key.dtype, device="cuda"
-                    ),
-                    cu_seqlens=torch.empty((3,), dtype=torch.int32, device="cuda"),
-                )
+                for num_splits, num_rows in _hd512_combine_warmup_shapes(
+                    compile_key.num_splits
+                ):
+                    _flash_attn_fwd_combine(
+                        torch.empty(
+                            (num_splits, num_rows, num_heads, 512),
+                            dtype=torch.float32,
+                            device="cuda",
+                        ),
+                        # The forward's LSE partials are seqlen-contiguous.
+                        torch.empty(
+                            (num_splits, num_heads, num_rows),
+                            dtype=torch.float32,
+                            device="cuda",
+                        ).transpose(-1, -2),
+                        torch.empty(
+                            (num_rows, num_heads, 512),
+                            dtype=compile_key.dtype,
+                            device="cuda",
+                        ),
+                        cu_seqlens=torch.empty(
+                            (num_rows + 1,), dtype=torch.int32, device="cuda"
+                        ),
+                        hd512_combine=True,
+                        max_seqlen_q=1,
+                    )
 
     def __call__(
         self,
