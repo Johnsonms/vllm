@@ -173,6 +173,19 @@ def get_scheduler_metadata(
     return scheduler_metadata
 
 
+def _fa4_window_sides(
+    real_window_size: tuple[int, int],
+) -> tuple[int | None, int | None]:
+    """FA4 window sides for vLLM's (left, right): None marks an unbounded side.
+
+    FA4 reads a negative side other than -1 as an offset; vLLM uses any negative
+    side for "unbounded", so map those to None. The runtime and the compile-only
+    wrappers both go through here, so warm-up and real calls get the same keys.
+    """
+    left, right = real_window_size
+    return (left if left >= 0 else None, right if right >= 0 else None)
+
+
 def flash_attn_varlen_func(
     q,
     k,
@@ -499,6 +512,7 @@ def flash_attn_varlen_func(
             if q_descale is None and k_descale is None and v_descale is None
             else TensorwiseScales(q_descale, k_descale, v_descale)
         )
+        fa4_window_left, fa4_window_right = _fa4_window_sides(real_window_size)
 
         # SM90 d512 accepts native FP16/BF16 Q and paged E4M3 K/V.
         # It uses compensated FP8 MMA with FP32 running accumulation.
@@ -520,8 +534,8 @@ def flash_attn_varlen_func(
             causal=causal,
             dynamic_causal=dynamic_causal,
             softcap=softcap,
-            window_size_left=real_window_size[0] if real_window_size[0] >= 0 else None,
-            window_size_right=real_window_size[1] if real_window_size[1] >= 0 else None,
+            window_size_left=fa4_window_left,
+            window_size_right=fa4_window_right,
             num_splits=num_splits,
             return_lse=return_softmax_lse,
             out=out,
@@ -583,6 +597,7 @@ def compile_flash_attn_varlen_func_from_specs(
     else:
         assert len(window_size) == 2
         real_window_size = (window_size[0], window_size[1])
+    fa4_window_left, fa4_window_right = _fa4_window_sides(real_window_size)
 
     if softmax_scale is None:
         softmax_scale = q_shape[-1] ** (-0.5)
@@ -630,8 +645,8 @@ def compile_flash_attn_varlen_func_from_specs(
             dynamic_causal_shape, torch.int32, 4
         ),
         softcap=softcap,
-        window_size_left=real_window_size[0],
-        window_size_right=real_window_size[1],
+        window_size_left=fa4_window_left,
+        window_size_right=fa4_window_right,
         num_splits=num_splits,
         return_lse=return_softmax_lse,
         out=out,
