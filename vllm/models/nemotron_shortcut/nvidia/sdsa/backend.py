@@ -1093,7 +1093,7 @@ class SdsaAttentionImpl(AttentionImpl):
                 page_table=page_table,
                 seqused_k=lengths,
                 softmax_scale=bmm1_scale,
-                scales=TensorwiseScales(v=v_descale),
+                scales=None if v_descale is None else TensorwiseScales(v=v_descale),
                 out=out,
                 **kwargs,
             )

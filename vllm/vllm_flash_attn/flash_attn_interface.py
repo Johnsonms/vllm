@@ -490,6 +490,16 @@ def flash_attn_varlen_func(
             _flash_attn_fwd,
         )
 
+        # FA4 takes scales=None for unscaled inputs; pass a TensorwiseScales
+        # only when at least one descale is set.
+        if fa4_fp8_kv_dequant:
+            q_descale = None
+        scales = (
+            None
+            if q_descale is None and k_descale is None and v_descale is None
+            else TensorwiseScales(q_descale, k_descale, v_descale)
+        )
+
         # SM90 d512 accepts native FP16/BF16 Q and paged E4M3 K/V.
         # It uses compensated FP8 MMA with FP32 running accumulation.
         # K/V descales are folded in-kernel; O is written in Q's native dtype.
@@ -520,9 +530,7 @@ def flash_attn_varlen_func(
             block_sparse_tensors=block_sparse_tensors,
             aux_tensors=aux_tensors,
             aux_tensor_leading_dims=aux_tensor_leading_dims,
-            scales=TensorwiseScales(
-                None if fa4_fp8_kv_dequant else q_descale, k_descale, v_descale
-            ),
+            scales=scales,
             output_scale=output_scale,
             fp8_kv_dequant=fa4_fp8_kv_dequant,
         )
