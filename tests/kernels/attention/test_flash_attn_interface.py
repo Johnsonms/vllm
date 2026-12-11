@@ -89,6 +89,10 @@ def test_fa4_descale_layout(
 
     fwd.assert_called_once()
     scales = fwd.call_args.kwargs["scales"]
+    if dtype == torch.bfloat16 or layout == "none":
+        # No descale reaches FA4: it gets scales=None, not an all-None object.
+        assert scales is None
+        return
     for name, original in descales.items():
         actual = getattr(scales, name.removesuffix("_descale"))
         if dtype == torch.bfloat16 or original is None:
