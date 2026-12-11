@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""CPU tests for the FlashAttention wrapper's input layout contract."""
+"""Tests for the FlashAttention wrapper: the arguments it hands FA4 (CPU, mocked)
+and its FA4 paged forward on SM100 (real kernel)."""
 
 import importlib.util
 import sys
@@ -160,3 +161,101 @@ def test_fa4_runtime_and_compile_only_send_the_same_window(
     expected = tuple(None if side < 0 else side for side in (window_size or (-1, -1)))
     for kwargs in (runtime, compile_only):
         assert (kwargs["window_size_left"], kwargs["window_size_right"]) == expected
+
+
+_PAGE, _HEADS, _KV_HEADS, _HEAD_DIM = 128, 8, 2, 128
+_SEQ_LENS = [(1, 300), (37, 129)]  # (query_len, kv_len) per sequence
+
+
+def _paged_reference(q, k_cache, v_cache, block_table, scale, descales):
+    group = _HEADS // _KV_HEADS
+    outs, start = [], 0
+    for b, (q_len, kv_len) in enumerate(_SEQ_LENS):
+        pages = block_table[b, : -(-kv_len // _PAGE)]
+        qb = q[start : start + q_len].float()
+        k = k_cache[pages].flatten(0, 1)[:kv_len].float()
+        v = v_cache[pages].flatten(0, 1)[:kv_len].float()
+        if descales is not None:
+            q_ds, k_ds, v_ds = descales
+            qb = qb * q_ds[b].repeat_interleave(group)[None, :, None]
+            k, v = k * k_ds[b][None, :, None], v * v_ds[b][None, :, None]
+        k, v = k.repeat_interleave(group, 1), v.repeat_interleave(group, 1)
+        s = torch.einsum("qhd,khd->hqk", qb, k) * scale
+        rows = kv_len - q_len + torch.arange(q_len, device=q.device)
+        cols = torch.arange(kv_len, device=q.device)
+        s.masked_fill_(cols[None, :] > rows[:, None], -torch.inf)
+        outs.append(torch.einsum("hqk,khd->qhd", s.softmax(-1), v))
+        start += q_len
+    return torch.cat(outs)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
+    reason="FA4 paged FP8 forward runs on SM100-family GPUs",
+)
+@pytest.mark.parametrize(
+    "dtype, layout, shared_kv_descale",
+    [
+        (torch.bfloat16, None, False),
+        (torch.float8_e4m3fn, "scalar", False),
+        (torch.float8_e4m3fn, "per_head", False),
+        (torch.float8_e4m3fn, "per_head", True),
+    ],
+)
+@torch.inference_mode()
+def test_fa4_paged_forward_into_out(dtype, layout, shared_kv_descale):
+    """The real kernel behind the mocked contract above: a paged forward into a
+    caller-owned `out`, over a BF16 cache (scales=None) and an FP8 cache with the
+    descale layouts the backends pass (scalar-expanded with stride 0, per head, one
+    tensor for K and V), matches the dequantized FP32 reference."""
+    from vllm.vllm_flash_attn.flash_attn_interface import flash_attn_varlen_func
+
+    torch.manual_seed(0)
+    batch, pages_per_seq = len(_SEQ_LENS), -(-max(kv for _, kv in _SEQ_LENS) // _PAGE)
+    num_pages = batch * pages_per_seq + 1
+    block_table = torch.randperm(num_pages, device="cuda", dtype=torch.int32)
+    block_table = block_table[: batch * pages_per_seq].view(batch, -1).contiguous()
+    q = torch.randn(sum(q for q, _ in _SEQ_LENS), _HEADS, _HEAD_DIM, device="cuda")
+    k_cache = torch.randn(num_pages, _PAGE, _KV_HEADS, _HEAD_DIM, device="cuda")
+    v_cache = torch.randn_like(k_cache)
+    q, k_cache, v_cache = (t.to(dtype) for t in (q, k_cache, v_cache))
+
+    descales = None
+    if dtype != torch.bfloat16:
+
+        def descale(value):
+            if layout == "scalar":
+                return torch.tensor(value, device="cuda").expand(batch, _KV_HEADS)
+            per_head = value * (1 + 0.25 * torch.arange(_KV_HEADS, device="cuda"))
+            return per_head.repeat(batch, 1)
+
+        k_ds = descale(0.75)
+        descales = (descale(0.5), k_ds, k_ds if shared_kv_descale else descale(1.25))
+
+    q_lens = torch.tensor([0] + [q for q, _ in _SEQ_LENS])
+    out = torch.full(q.shape, float("nan"), device="cuda", dtype=torch.bfloat16)
+    scale = _HEAD_DIM**-0.5
+    result = flash_attn_varlen_func(
+        q,
+        k_cache,
+        v_cache,
+        max_seqlen_q=max(q for q, _ in _SEQ_LENS),
+        cu_seqlens_q=q_lens.cumsum(0).to("cuda", torch.int32),
+        max_seqlen_k=max(kv for _, kv in _SEQ_LENS),
+        seqused_k=torch.tensor([kv for _, kv in _SEQ_LENS], device="cuda").int(),
+        block_table=block_table,
+        softmax_scale=scale,
+        causal=True,
+        out=out,
+        q_descale=None if descales is None else descales[0],
+        k_descale=None if descales is None else descales[1],
+        v_descale=None if descales is None else descales[2],
+        fa_version=4,
+    )
+
+    assert result.data_ptr() == out.data_ptr()
+    ref = _paged_reference(q, k_cache, v_cache, block_table, scale, descales)
+    err = ((out.float() - ref).norm() / ref.norm()).item()
+    # Measured on B300: 0.0022 for BF16 (output rounding); 0.025-0.026 for FP8,
+    # which also rounds P to FP8 before P@V.
+    assert err < (0.004 if dtype == torch.bfloat16 else 0.035), err
