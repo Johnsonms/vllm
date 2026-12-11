@@ -38,8 +38,10 @@ if(VLLM_FLASH_ATTN_SRC_DIR)
 else()
   FetchContent_Declare(
           vllm-flash-attn
-          GIT_REPOSITORY https://github.com/vllm-project/flash-attention.git
-          GIT_TAG cb32b88131573a3d10784b851e583f3d8d47d406
+          # vllm-project/flash-attention main + FA4 integration candidate T-rc6
+          # (flash_attn/cute only), branch kopt/vllm-fa-sync-T-rc6-n1211a. Candidate only.
+          GIT_REPOSITORY https://github.com/Johnsonms/flash-attention.git
+          GIT_TAG b41881ab7fe8d29274facfe6ce7401d6ef7376fd
           GIT_PROGRESS TRUE
           # Don't share the vllm-flash-attn build between build types
           BINARY_DIR ${CMAKE_BINARY_DIR}/vllm-flash-attn
