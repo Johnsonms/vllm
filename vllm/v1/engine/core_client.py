@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
 import contextlib
+import contextvars
 import queue
 import sys
 import uuid
@@ -9,7 +10,7 @@ import weakref
 from abc import ABC, abstractmethod
 from array import array
 from collections import Counter, defaultdict
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Generator, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass
 from multiprocessing.queues import Queue
@@ -83,6 +84,32 @@ AnyFuture: TypeAlias = asyncio.Future[Any] | Future[Any]
 _R = TypeVar("_R")  # Return type for collective_rpc
 
 EngineIdentity = bytes
+
+
+_coalesce_adds: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "coalesce_adds", default=False
+)
+
+
+@contextlib.contextmanager
+def coalesce_add_requests() -> Generator[None]:
+    """Send the requests that tasks started in this scope add in the same event
+    loop iteration to the engine as one message.
+
+    The engine schedules a step as soon as it has a request. When the inputs of
+    one call are added one message at a time, that step holds only the first of
+    them and the others wait for it to finish."""
+    token = _coalesce_adds.set(True)
+    try:
+        yield
+    finally:
+        _coalesce_adds.reset(token)
+
+
+@dataclass
+class _PendingAdds:
+    requests: list[EngineCoreRequest]
+    sent: asyncio.Future[None]
 
 
 def _with_packed_prompt(request: EngineCoreRequest) -> EngineCoreRequest:
@@ -1231,6 +1258,7 @@ class AsyncMPClient(MPClient):
         self.client_count = client_count
         self.client_index = client_index
         self.outputs_queue = asyncio.Queue[EngineCoreOutputs | Exception]()
+        self._pending_adds: _PendingAdds | None = None
 
         # locally-cached engine status
         self._engine_status: dict[int, dict] = {}
@@ -1397,8 +1425,48 @@ class AsyncMPClient(MPClient):
 
     async def add_request_async(self, request: EngineCoreRequest) -> None:
         request.client_index = self.client_index
-        await self._send_input(EngineCoreRequestType.ADD, _with_packed_prompt(request))
+        request = _with_packed_prompt(request)
+        if _coalesce_adds.get():
+            # Shielded: a cancelled caller must not cancel the others' send.
+            await asyncio.shield(self._add_coalesced(request))
+        else:
+            await self._send_input(EngineCoreRequestType.ADD, request)
         self._ensure_output_queue_task()
+
+    def _add_coalesced(self, request: EngineCoreRequest) -> asyncio.Future[None]:
+        pending = self._pending_adds
+        if pending is None:
+            loop = asyncio.get_running_loop()
+            pending = self._pending_adds = _PendingAdds([], loop.create_future())
+            # Runs after the tasks that are already ready to add their request.
+            loop.call_soon(self._send_pending_adds)
+        pending.requests.append(request)
+        return pending.sent
+
+    def _send_pending_adds(self) -> None:
+        pending, self._pending_adds = self._pending_adds, None
+        assert pending is not None
+        requests, sent = pending.requests, pending.sent
+
+        def on_sent(send: asyncio.Future[Any]) -> None:
+            if sent.done():
+                return
+            if send.cancelled():
+                sent.cancel()
+            elif (exc := send.exception()) is not None:
+                sent.set_exception(exc)
+            else:
+                sent.set_result(None)
+
+        try:
+            if len(requests) == 1:
+                send = self._send_input(EngineCoreRequestType.ADD, requests[0])
+            else:
+                send = self._send_input(EngineCoreRequestType.ADD_BATCH, requests)
+        except Exception as e:
+            sent.set_exception(e)
+            return
+        asyncio.ensure_future(send).add_done_callback(on_sent)
 
     async def abort_requests_async(self, request_ids: list[str]) -> None:
         if request_ids and not self.resources.engine_dead:
