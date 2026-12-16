@@ -115,7 +115,9 @@ def test_rust_engine_encoder_profile_builds_dummies(monkeypatch, modality):
 
     items = budget.get_dummy_encoder_profile_inputs(modality)
 
-    assert len(items) == budget.mm_max_items_per_batch[modality]
+    # Whole dummies, plus at most one covering the rest of the encoder budget.
+    num_items = budget.mm_max_items_per_batch[modality]
+    assert len(items) in (num_items, num_items + 1)
     assert all(item_modality == modality for item_modality, _ in items)
 
 

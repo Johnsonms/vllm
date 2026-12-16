@@ -11,12 +11,14 @@ import transformers
 from packaging.version import Version
 
 from vllm.assets.video import VideoAsset
+from vllm.config import SchedulerConfig, VllmConfig
 from vllm.model_executor.models.glm4_1v import (
     Glm4vForConditionalGeneration,
     Glm4vProcessingInfo,
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.cache import MultiModalProcessorOnlyCache
+from vllm.multimodal.encoder_budget import MultiModalBudget
 from vllm.multimodal.inputs import batched_tensors_equal
 from vllm.multimodal.video import DynamicVideoBackend, VideoBackend
 
@@ -277,3 +279,31 @@ def test_video_timestamps_follow_processor_sampling(
         assert torch.equal(data["video_grid_thw"], reference["video_grid_thw"])
         assert processed["prompt_token_ids"] == reference["input_ids"][0].tolist()
         assert mm_data["video"][0][1] == metadata
+
+
+def test_encoder_profile_covers_encoder_budget():
+    # The largest dummy (a video) fills only 12168 of the 16384 budget tokens,
+    # while ten 1024x1024 images (13690 tokens) fit in one encoder step.
+    ctx = build_model_context(
+        "zai-org/GLM-4.1V-9B-Thinking",
+        model_config_kwargs={"max_model_len": 16384},
+        limit_mm_per_prompt={"image": 4, "video": 1},
+    )
+    scheduler_config = SchedulerConfig(
+        max_model_len=16384,
+        max_num_batched_tokens=16384,
+        is_encoder_decoder=False,
+    )
+    budget = MultiModalBudget(
+        VllmConfig(model_config=ctx.model_config, scheduler_config=scheduler_config),
+        MULTIMODAL_REGISTRY,
+        enable_cache=False,
+    )
+    merge_size = ctx.get_hf_config().vision_config.spatial_merge_size
+    profiled = sum(
+        int(item.get_data()[f"{modality}_grid_thw"].prod()) // merge_size**2
+        for modality, item in budget.get_dummy_encoder_profile_inputs()
+    )
+
+    assert budget.get_encoder_budget() == 16384
+    assert profiled >= budget.get_encoder_budget()

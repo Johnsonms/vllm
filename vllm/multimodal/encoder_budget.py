@@ -9,7 +9,7 @@ from vllm.multimodal.cache import (
     processor_only_cache_from_config,
 )
 from vllm.multimodal.inputs import MultiModalKwargsItem
-from vllm.multimodal.processing import BaseMultiModalProcessor
+from vllm.multimodal.processing import BaseMultiModalProcessor, BaseProcessingInfo
 from vllm.multimodal.registry import MultiModalRegistry
 from vllm.utils.jsontree import json_map_leaves
 from vllm.utils.torch_utils import set_default_torch_num_threads
@@ -224,7 +224,7 @@ class MultiModalBudget:
                 else self.mm_max_items_per_batch[modality]
             )
             remainder_inputs = self._get_dummy_encoder_profile_remainder(
-                modality, seq_len, num_embeds, max_items_per_batch
+                modality, seq_len, num_embeds, max_items_per_batch, dummy_mm_item
             )
 
         # We use the cache so that the item is saved to the cache,
@@ -239,6 +239,7 @@ class MultiModalBudget:
         seq_len: int,
         num_embeds: int,
         num_items: int,
+        item: MultiModalKwargsItem,
     ) -> list[tuple[str, MultiModalKwargsItem]]:
         if num_items >= self.max_num_reqs * self.mm_limits[modality]:
             return []
@@ -255,6 +256,10 @@ class MultiModalBudget:
             return []
 
         info = self.processor.info
+        if type(info).get_dummy_seq_len is BaseProcessingInfo.get_dummy_seq_len:
+            # No smaller dummy can be made, but real items smaller than the
+            # largest one can fill the rest of the budget: cover it whole.
+            return [(modality, item)]
         remainder_seq_len = info.get_dummy_seq_len(self.max_model_len, remainder)
         if remainder_seq_len == seq_len:
             return []
