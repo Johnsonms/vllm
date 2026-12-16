@@ -98,6 +98,7 @@ class ModelState(ABC):
                     observability_config
                     and observability_config.enable_mm_processor_stats
                 ),
+                compiled=vllm_config.compilation_config.compile_mm_encoder,
             )
 
     @property

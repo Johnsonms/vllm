@@ -18,6 +18,8 @@ import numpy as np
 import pytest
 import torch
 
+import vllm.kernels  # noqa: F401 registers the IR kernels
+from vllm import ir
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.models.interfaces import SupportsEncoderCudaGraph
 from vllm.multimodal.inputs import (
@@ -407,6 +409,37 @@ def test_execute_mm_encoder_sorts_by_modality():
         outputs = runner.execute_mm_encoder(mm_kwargs)
     assert group.call_args.args[0] == [mm_kwargs[i] for i in (1, 3, 0, 2)]
     assert [int(o) for o in outputs] == [0, 1, 2, 3]
+
+
+@pytest.mark.skipif(
+    "vllm_c" not in ir.ops.rms_norm.supported_providers(),
+    reason="needs the vllm_c RMSNorm kernel",
+)
+@pytest.mark.parametrize("compiled", [False, True])
+def test_eager_encoder_prefers_ir_kernels_over_native(compiled):
+    """Native IR impls rely on Inductor fusion: an encoder that is not compiled
+    must run RMSNorm as the vllm_c kernel, without leaking to the LM."""
+    seen = []
+    with ir.ops.rms_norm.set_priority(["native"]):
+        runner = EncoderRunner(
+            model=MagicMock(),
+            max_num_tokens=64,
+            hidden_size=HIDDEN,
+            encoder_cache=EncoderCache(),
+            dtype=torch.float32,
+            device=torch.device("cpu"),
+            compiled=compiled,
+        )
+        runner.model.embed_multimodal.side_effect = lambda x: (
+            seen.append(ir.ops.rms_norm.get_priority()) or [torch.ones(1, 1)]
+        )
+        with patch(
+            "vllm.v1.worker.gpu.mm.encoder_runner.group_and_batch_mm_kwargs",
+            return_value=[("image", 1, {"x": 0})],
+        ):
+            runner.execute_mm_encoder([("image", 0)])
+        assert ir.ops.rms_norm.get_priority() == ["native"]
+    assert seen == [["native"] if compiled else ["vllm_c", "native"]]
 
 
 def test_execute_mm_encoder_is_a_noop_without_scheduled_items():

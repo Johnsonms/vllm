@@ -3,12 +3,13 @@
 import threading
 import time
 from collections.abc import Collection
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
 
+from vllm import ir
 from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces import SupportsMultiModal, supports_realtime
 from vllm.multimodal.encoder_budget import MultiModalBudget
@@ -44,6 +45,7 @@ class EncoderRunner:
         device: torch.device,
         cudagraph_manager: "EncoderCudaGraphManager | None" = None,
         enable_timing: bool = False,
+        compiled: bool = False,
     ):
         self.model = model
         self.max_num_tokens = max_num_tokens
@@ -56,6 +58,12 @@ class EncoderRunner:
         self.enable_timing = enable_timing
         self.encoder_timing_registry: dict[str, EncoderTimingStats] = {}
         self._timing_lock = threading.Lock()
+        # The native IR impls rely on Inductor fusing them; eager, prefer kernels.
+        self.eager_ir_priority = [
+            (op, ["vllm_c", "native"])
+            for op in (ir.ops.rms_norm, ir.ops.fused_add_rms_norm)
+            if not compiled and op.get_priority() == ["native"]
+        ]
 
         self.inputs_embeds = torch.zeros(
             max_num_tokens, hidden_size, dtype=dtype, device=device
@@ -200,11 +208,13 @@ class EncoderRunner:
                 and cg_manager.supports_batch(modality, mm_kwargs_batch)
                 else None
             )
-            batch_outputs = (
-                cudagraph_output
-                if cudagraph_output is not None
-                else self.model.embed_multimodal(**mm_kwargs_batch)
-            )
+            if cudagraph_output is not None:
+                batch_outputs = cudagraph_output
+            else:
+                with ExitStack() as stack:
+                    for op, priority in self.eager_ir_priority:
+                        stack.enter_context(op.set_priority(priority))
+                    batch_outputs = self.model.embed_multimodal(**mm_kwargs_batch)
             sanity_check_mm_encoder_outputs(batch_outputs, expected_num_items=num_items)
             encoder_outputs.extend(batch_outputs)
         return [encoder_outputs[i] for i in np.argsort(order)]
