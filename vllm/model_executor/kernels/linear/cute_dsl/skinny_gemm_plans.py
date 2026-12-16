@@ -505,10 +505,42 @@ SM100_SKINNY_GEMM_PLANS: dict[tuple[int, int], SkinnyGemmPlan] = {
     },
 }
 
+# B200 only (not measured on B300). Dense Llama-3.1-8B local shapes at TP=1/2; every
+# entry beats cuBLAS by at least 10% under CUDA graph replay. The attention
+# projections share the Qwen3-8B shapes above; the TP1 LM head gain is below 10% and
+# is not listed.
+SM100_B200_SKINNY_GEMM_PLANS: dict[tuple[int, int], SkinnyGemmPlan] = {
+    # Llama-3.1-8B TP2 gate_up.
+    (14336, 4096): {
+        1: SkinnyGemmConfig(1, 256, 2, k_unroll=4, vector_width=4, static_k=4096),
+        2: SkinnyGemmConfig(2, 128, 2, k_unroll=4, vector_width=4, static_k=4096),
+    },
+    # Llama-3.1-8B TP1 gate_up.
+    (28672, 4096): {
+        1: SkinnyGemmConfig(1, 256, 2, k_unroll=2, vector_width=4, static_k=4096),
+        2: SkinnyGemmConfig(2, 128, 2, k_unroll=2, vector_width=4, static_k=4096),
+    },
+    # Llama-3.1-8B TP2 lm_head.
+    (64128, 4096): {
+        1: SkinnyGemmConfig(1, 32, 2, k_unroll=4, vector_width=4, static_k=4096),
+        2: SkinnyGemmConfig(2, 128, 2, vector_width=4, static_k=4096),
+    },
+    # Llama-3.1-8B TP2 down.
+    (4096, 7168): {
+        1: SkinnyGemmConfig(1, 128, 1, k_unroll=2, vector_width=4, static_k=7168),
+        2: SkinnyGemmConfig(2, 128, 2, vector_width=4, static_k=7168),
+    },
+    # Llama-3.1-8B TP1 down.
+    (4096, 14336): {
+        1: SkinnyGemmConfig(1, 256, 1, k_unroll=2, vector_width=2, static_k=14336),
+        2: SkinnyGemmConfig(2, 256, 2, k_unroll=2, vector_width=4, static_k=14336),
+    },
+}
+
 SKINNY_GEMM_PLANS_BY_CAPABILITY: dict[
     tuple[int, int] | None, dict[tuple[int, int], SkinnyGemmPlan]
 ] = {
-    (10, 0): SM100_SKINNY_GEMM_PLANS,
+    (10, 0): SM100_SKINNY_GEMM_PLANS | SM100_B200_SKINNY_GEMM_PLANS,
     # B300: every entry also beats cuBLAS by at least 10% on SM103.
     (10, 3): SM100_SKINNY_GEMM_PLANS,
     (12, 1): SM121_SKINNY_GEMM_PLANS,
