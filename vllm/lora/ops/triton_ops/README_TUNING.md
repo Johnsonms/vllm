@@ -79,3 +79,6 @@ the 256 entry. With the default CUDA graph sizes, graph capture compiles the
 variants these entries use, so prefill showed no Triton JIT warning on live
 requests in our 32 served test rounds (H100). With other capture sizes a
 first-use compile can still happen.
+
+`benchmarks/kernels/benchmark_lora_tune.py` runs that search and writes these
+files; its docstring gives the command used for the shipped H100 files.
