@@ -5,7 +5,12 @@
 import json
 
 import pytest
+import torch
 
+import vllm.lora.ops.triton_ops.lora_expand_fp8_op as expand_fp8_op
+import vllm.lora.ops.triton_ops.lora_expand_op as expand_op
+import vllm.lora.ops.triton_ops.lora_shrink_fp8_op as shrink_fp8_op
+import vllm.lora.ops.triton_ops.lora_shrink_op as shrink_op
 import vllm.lora.ops.triton_ops.utils as lora_utils
 from vllm import envs
 
@@ -117,12 +122,157 @@ def test_no_packaged_file_keeps_default(packaged, monkeypatch):
     assert _shrink() != TUNED
 
 
+def test_batch_above_tuned_range_uses_largest_entry(packaged):
+    # Prefill batches above the largest tuned m reuse that entry (compiled by
+    # CUDA graph capture), instead of a default variant compiled on first use.
+    assert _shrink(batch=8192) == TUNED
+
+
+def test_allow_packaged_false_keeps_default(packaged):
+    got = lora_utils.get_lora_op_configs(
+        "shrink",
+        max_loras=2,
+        batch=1,
+        hidden_size=4096,
+        rank=16,
+        num_slices=3,
+        allow_packaged=False,
+    )
+    assert got == lora_utils.get_default_lora_op_config("shrink", 1, 16, 3)
+    assert got != TUNED
+
+
+def test_user_folder_without_file_uses_packaged(
+    packaged, monkeypatch, tmp_path_factory
+):
+    # A user folder with no file for this GPU falls through to the packaged one.
+    user = tmp_path_factory.mktemp("empty_user")
+    monkeypatch.setattr(envs, "VLLM_TUNED_CONFIG_FOLDER", str(user), raising=False)
+    _clear()
+    assert _shrink() == TUNED
+
+
+def test_empty_m_map_keeps_default(packaged):
+    data = {"2": {"3": {}}}
+    (packaged / "NVIDIA_H100_80GB_HBM3_SHRINK.json").write_text(json.dumps(data))
+    _clear()
+    assert _shrink() == lora_utils.get_default_lora_op_config("shrink", 1, 16, 3)
+
+
+class _Stop(Exception):
+    pass
+
+
+def _spy(monkeypatch, module) -> dict:
+    """Record the kwargs an op passes to get_lora_op_configs, then stop."""
+    seen: dict = {}
+
+    def fake(*args, **kwargs):
+        seen.update(kwargs)
+        raise _Stop
+
+    monkeypatch.setattr(module, "get_lora_op_configs", fake)
+    return seen
+
+
+def _meta(m: int, device: str) -> dict:
+    # One adapter (id 0) for all m tokens; max_loras + 1 = 2 slots.
+    return dict(
+        token_lora_mapping=torch.zeros(m, dtype=torch.int32, device=device),
+        token_indices_sorted_by_lora_ids=torch.arange(
+            m, dtype=torch.int32, device=device
+        ),
+        num_tokens_per_lora=torch.tensor([m, 0], dtype=torch.int32, device=device),
+        lora_token_start_loc=torch.tensor([0, m, m], dtype=torch.int32, device=device),
+        lora_ids=torch.tensor([0, -1], dtype=torch.int32, device=device),
+        no_lora_flag_cpu=torch.tensor([False]),
+        num_active_loras=torch.tensor([1]),
+    )
+
+
+def _shrink_args(m=4, k=256, r=16, slices=3, device="cuda"):
+    x = torch.randn(m, k, dtype=torch.bfloat16, device=device)
+    a = [torch.randn(1, r, k, dtype=torch.bfloat16, device=device)] * slices
+    out = torch.zeros(slices, m, r, dtype=torch.float32, device=device)
+    return x, a, out
+
+
+def _expand_args(m=4, n=256, r=16, slices=3, in_dtype=torch.float32, device="cuda"):
+    x = torch.randn(slices, m, r, dtype=in_dtype, device=device)
+    b = [torch.randn(1, n, r, dtype=torch.bfloat16, device=device)] * slices
+    out = torch.zeros(m, n * slices, dtype=torch.bfloat16, device=device)
+    return x, b, out
+
+
+cuda_only = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+
+
+@cuda_only
+@pytest.mark.parametrize("reduction,allowed", [("atomic", True), ("kernel", False)])
+def test_shrink_packaged_only_for_atomic_reduction(
+    packaged, monkeypatch, reduction, allowed
+):
+    seen = _spy(monkeypatch, shrink_op)
+    x, a, out = _shrink_args()
+    with pytest.raises(_Stop):
+        shrink_op._lora_shrink(
+            x,
+            a,
+            out,
+            **_meta(x.size(0), "cuda"),
+            scaling=1.0,
+            split_k_reduction=reduction,
+        )
+    assert seen["allow_packaged"] is allowed
+
+
+@cuda_only
 @pytest.mark.parametrize(
-    "path",
-    sorted(lora_utils._PACKAGED_LORA_CONFIG_DIR.glob("*.json")),
-    ids=lambda p: p.name,
+    "in_dtype,allowed", [(torch.float32, True), (torch.bfloat16, False)]
 )
-def test_shipped_files_are_well_formed(path):
+def test_expand_packaged_only_for_fp32_input(packaged, monkeypatch, in_dtype, allowed):
+    seen = _spy(monkeypatch, expand_op)
+    x, b, out = _expand_args(in_dtype=in_dtype)
+    with pytest.raises(_Stop):
+        expand_op._lora_expand(x, b, out, **_meta(x.size(1), "cuda"))
+    assert seen["allow_packaged"] is allowed
+
+
+@cuda_only
+def test_fp8_shrink_never_uses_packaged(packaged, monkeypatch):
+    seen = _spy(monkeypatch, shrink_fp8_op)
+    x, a, out = _shrink_args()
+    with pytest.raises(_Stop):
+        shrink_fp8_op._lora_shrink_fp8(
+            x, a, out, **_meta(x.size(0), "cuda"), scaling=1.0, b_scale=None
+        )
+    assert seen["allow_packaged"] is False
+
+
+@cuda_only
+def test_fp8_expand_never_uses_packaged(packaged, monkeypatch):
+    # Even with the fp32 input that the dense expand would accept.
+    seen = _spy(monkeypatch, expand_fp8_op)
+    x, b, out = _expand_args()
+    with pytest.raises(_Stop):
+        expand_fp8_op._lora_expand_fp8(
+            x, b, out, **_meta(x.size(1), "cuda"), b_scale=None
+        )
+    assert seen["allow_packaged"] is False
+
+
+# The files shipped with vLLM. A missing file fails here instead of silently
+# collecting zero parametrized cases.
+SHIPPED = [
+    "NVIDIA_H100_80GB_HBM3_SHRINK.json",
+    "NVIDIA_H100_80GB_HBM3_EXPAND_TRUE.json",
+]
+
+
+@pytest.mark.parametrize("name", SHIPPED)
+def test_shipped_files_are_well_formed(name):
+    path = lora_utils._PACKAGED_LORA_CONFIG_DIR / name
+    assert path.is_file(), f"missing packaged config {path}"
     required = {"block_m", "block_n", "block_k", "num_warps", "num_ctas", "num_stages"}
     data = json.loads(path.read_text())
     n_entries = 0
@@ -132,7 +282,14 @@ def test_shipped_files_are_well_formed(path):
                 for by_n in by_k.values():
                     for cfg in by_n.values():
                         assert required <= cfg.keys(), cfg
-                        if "SHRINK" in path.name:
+                        if "SHRINK" in name:
                             assert cfg["split_k"] >= 1
                         n_entries += 1
     assert n_entries > 0
+
+
+def test_no_unlisted_shipped_files():
+    on_disk = sorted(
+        p.name for p in lora_utils._PACKAGED_LORA_CONFIG_DIR.glob("*.json")
+    )
+    assert on_disk == sorted(SHIPPED)

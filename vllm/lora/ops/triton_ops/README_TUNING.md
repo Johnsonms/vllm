@@ -64,10 +64,16 @@ where `i` is an optional dimension in the `fused_moe_lora` configuration, repres
 When `VLLM_TUNED_CONFIG_FOLDER` has no file for a dense shrink / expand op,
 vLLM looks in `vllm/lora/ops/triton_ops/configs/` for a file with the same
 name. A packaged entry is used only when `num_slices`, `k` and `n` match the
-call exactly; any other shape keeps the built-in default. Batch-invariant mode
-always keeps the default.
+call exactly; any other shape keeps the built-in default. The built-in default
+is also kept in batch-invariant mode, for the `kernel` split-K reduction, for
+the FP8 ops, and for expand inputs other than the fp32 shrink output, since
+the packaged entries were not tuned for those.
 
 `benchmarks/kernels/benchmark_lora_tune.py` writes these files. It times each
-candidate with CUDA graphs and keeps a candidate only if its output matches
-the default config. Its docstring gives the command used for the shipped H100
-files (Qwen3-8B shapes, rank 16, one adapter).
+candidate with CUDA graphs, keeps a candidate only if its output matches the
+default config, and re-times the winner against the default (alternating, 4
+rounds); an entry keeps the default unless the winner is at least 2 % faster.
+Batches stop at 256: larger batches reuse the 256 entry, which CUDA graph
+capture compiles, so prefill adds no Triton compile on a live request. Its
+docstring gives the command used for the shipped H100 files (Qwen3-8B shapes,
+rank 16, one and four adapters).
