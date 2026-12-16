@@ -13,6 +13,7 @@ from vllm.model_executor.layers.fused_moe import (
     unquantized_fused_moe_method as unquantized_module,
 )
 from vllm.model_executor.layers.fused_moe.config import RoutingMethodType
+from vllm.model_executor.layers.fused_moe.oracle import fp8 as fp8_oracle
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.quantization import fp8 as fp8_module
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
@@ -161,12 +162,47 @@ def test_fp8_block_aligned_tp_preserves_checkpoint(
         assert torch.equal(torch.cat(parts, dim=2 if name == "w2" else 1), expected)
 
 
+def _set_trtllm_runs_padded_shard(monkeypatch, runs: bool):
+    """Decide whether FlashInfer TRTLLM accepts the padded TP shard, so that
+    the layout choice of `auto` does not depend on the test GPU."""
+    original = fp8_oracle.Fp8MoEKernelOracle.try_backend
+
+    def try_backend(self, backend, *args, **kwargs):
+        if backend == fp8_oracle.Fp8MoeBackend.FLASHINFER_TRTLLM:
+            return (RoutedExperts if runs else None), []
+        return original(self, backend, *args, **kwargs)
+
+    monkeypatch.setattr(fp8_oracle.Fp8MoEKernelOracle, "try_backend", try_backend)
+
+
 @pytest.mark.parametrize("backend", ["auto", "triton"])
 @pytest.mark.parametrize("tp_size,block", [(2, 64), (4, 32)])
 def test_fp8_tp_default_keeps_refined_layout(monkeypatch, backend, tp_size, block):
+    # Without a TRTLLM kernel for the padded shard, `auto` refines the scales.
+    _set_trtllm_runs_padded_shard(monkeypatch, runs=False)
     layer = _make_fp8_tp_experts(monkeypatch, tp_size, 0, backend)
     assert layer.moe_config.intermediate_size_per_partition == 640 // tp_size
     assert layer.quant_method.moe_block_shape == [block, block]
+
+
+@pytest.mark.parametrize("tp_size,padded", [(2, 384), (4, 256)])
+def test_fp8_tp_auto_pads_when_trtllm_runs_padded_shard(monkeypatch, tp_size, padded):
+    # `auto` pads to whole checkpoint blocks when TRTLLM can run the padded
+    # shard, instead of refining the scales to a block only Triton accepts.
+    _set_trtllm_runs_padded_shard(monkeypatch, runs=True)
+    layer = _make_fp8_tp_experts(monkeypatch, tp_size, 0, "auto")
+    assert layer.moe_config.intermediate_size_per_partition == padded
+    assert layer.moe_config.tp_shard_with_padding
+    assert layer.quant_method.moe_block_shape == [128, 128]
+    assert layer.quant_method.weight_scale_refine is None
+
+
+def test_fp8_tp_pinned_triton_keeps_refined_layout_when_trtllm_runs(monkeypatch):
+    # Padding is only an `auto` decision: a pinned Triton backend still refines.
+    _set_trtllm_runs_padded_shard(monkeypatch, runs=True)
+    layer = _make_fp8_tp_experts(monkeypatch, 2, 0, "triton")
+    assert layer.moe_config.intermediate_size_per_partition == 320
+    assert layer.quant_method.moe_block_shape == [64, 64]
 
 
 @pytest.mark.parametrize(
