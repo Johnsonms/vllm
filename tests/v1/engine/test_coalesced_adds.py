@@ -11,16 +11,20 @@ from collections import deque
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
 import zmq
 
 from vllm.pooling_params import PoolingParams
+from vllm.sampling_params import RequestOutputKind
 from vllm.v1.engine import EngineCoreRequest, EngineCoreRequestType
+from vllm.v1.engine.async_llm import AsyncLLM
 from vllm.v1.engine.core import EngineCoreProc
 from vllm.v1.engine.core_client import (
     AsyncMPClient,
     _with_packed_prompt,
     coalesce_add_requests,
 )
+from vllm.v1.engine.output_processor import OutputProcessor, RequestOutputCollector
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 
 ADD = EngineCoreRequestType.ADD
@@ -299,6 +303,115 @@ def test_send_failure_after_every_caller_was_cancelled_is_retrieved():
     assert unhandled == []
     # The requests never reached the engine, so there is nothing to abort.
     assert message_types(socket) == [ADD_BATCH]
+
+
+def test_request_that_cannot_be_encoded_fails_alone():
+    client, socket = make_client()
+    encoder = client.encoder
+
+    def encode(obj: Any) -> Any:
+        requests = obj if isinstance(obj, list) else [obj]
+        if any(request.request_id == "request-1" for request in requests):
+            raise TypeError("cannot encode request-1")
+        return encoder.encode(obj)
+
+    client.encoder = SimpleNamespace(encode=encode)  # type: ignore[assignment]
+
+    async def add_all() -> list[Any]:
+        with coalesce_add_requests():
+            return await asyncio.gather(
+                *(client.add_request_async(make_request(i)) for i in range(3)),
+                return_exceptions=True,
+            )
+
+    results = asyncio.run(add_all())
+
+    assert results[0] is None and results[2] is None
+    assert isinstance(results[1], TypeError)
+    assert message_types(socket) == [ADD, ADD]
+    assert [
+        decode_message(socket, i, EngineCoreRequest).request_id for i in range(2)
+    ] == ["request-0", "request-2"]
+
+
+def make_async_llm(client: AsyncMPClient) -> AsyncLLM:
+    """An AsyncLLM with just the state used to register and add a request."""
+    llm = object.__new__(AsyncLLM)
+    llm.output_processor = OutputProcessor(None, collect_stats=False)
+    client.shutdown = lambda timeout=None: None  # type: ignore[method-assign]
+    llm.engine_core = client
+    llm.log_requests = False
+    llm.check_admission = lambda *args, **kwargs: None  # type: ignore[method-assign]
+    return llm
+
+
+async def start_llm_adds(llm: AsyncLLM, count: int) -> list[asyncio.Task[None]]:
+    def add(index: int) -> Any:
+        request = make_request(index)
+        queue = RequestOutputCollector(RequestOutputKind.FINAL_ONLY, request.request_id)
+        return llm._add_request(request, None, None, 0, queue)
+
+    with coalesce_add_requests():
+        tasks = [asyncio.create_task(add(i)) for i in range(count)]
+        await asyncio.sleep(0)
+    assert llm.output_processor.get_num_unfinished_requests() == count
+    return tasks
+
+
+def test_frontend_forgets_requests_of_a_call_cancelled_before_the_send():
+    client, socket = make_client()
+    llm = make_async_llm(client)
+
+    async def run() -> None:
+        tasks = await start_llm_adds(llm, 4)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    asyncio.run(run())
+
+    assert socket.messages == []
+    assert llm.output_processor.get_num_unfinished_requests() == 0
+
+
+def test_frontend_forgets_a_request_cancelled_during_the_send():
+    client, socket = make_client(complete_sends=False)
+    llm = make_async_llm(client)
+
+    async def run() -> None:
+        tasks = await start_llm_adds(llm, 3)
+        await asyncio.sleep(0)
+        tasks[1].cancel()
+        await asyncio.sleep(0)
+        socket.sends[0].set_result(None)
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    asyncio.run(run())
+
+    assert message_types(socket) == [ADD_BATCH, ABORT]
+    assert decode_message(socket, 1) == ["request-1"]
+    # The two other requests wait for their outputs.
+    assert sorted(llm.output_processor.request_states) == ["request-0", "request-2"]
+
+
+def test_frontend_forgets_a_request_whose_send_failed():
+    client, _ = make_client()
+    llm = make_async_llm(client)
+
+    def fail() -> None:
+        raise RuntimeError("engine is dead")
+
+    client.ensure_alive = fail  # type: ignore[method-assign]
+
+    async def run() -> None:
+        request = make_request(0)
+        queue = RequestOutputCollector(RequestOutputKind.FINAL_ONLY, request.request_id)
+        await llm._add_request(request, None, None, 0, queue)
+
+    with pytest.raises(RuntimeError, match="engine is dead"):
+        asyncio.run(run())
+
+    assert llm.output_processor.get_num_unfinished_requests() == 0
 
 
 def make_engine() -> tuple[EngineCoreProc, list[Any]]:

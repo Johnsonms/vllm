@@ -1470,9 +1470,12 @@ class AsyncMPClient(MPClient):
         pending.flush.cancel()
         # A caller that was cancelled before the send does not add its request.
         adds = [(request, sent) for request, sent in pending.adds if not sent.done()]
-        if not adds:
-            return
+        if adds:
+            self._send_adds(adds)
 
+    def _send_adds(
+        self, adds: list[tuple[EngineCoreRequest, asyncio.Future[None]]]
+    ) -> None:
         def on_sent(send: asyncio.Future[Any]) -> None:
             exc = None if send.cancelled() else send.exception()
             unread = []
@@ -1497,8 +1500,13 @@ class AsyncMPClient(MPClient):
                     EngineCoreRequestType.ADD_BATCH, [request for request, _ in adds]
                 )
         except Exception as e:
-            for _, sent in adds:
-                sent.set_exception(e)
+            if len(adds) == 1:
+                adds[0][1].set_exception(e)
+                return
+            # Nothing was sent. The adds may come from unrelated calls, so
+            # send them one by one: only the request that cannot be sent fails.
+            for add in adds:
+                self._send_adds([add])
             return
         asyncio.ensure_future(send).add_done_callback(on_sent)
 
