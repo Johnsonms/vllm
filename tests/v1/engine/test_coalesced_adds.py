@@ -3,19 +3,29 @@
 """Requests added in one event loop iteration reach the engine as one message."""
 
 import asyncio
+import gc
 import queue
+import threading
 import time
 from collections import deque
+from types import SimpleNamespace
 from typing import Any
+
+import zmq
 
 from vllm.pooling_params import PoolingParams
 from vllm.v1.engine import EngineCoreRequest, EngineCoreRequestType
 from vllm.v1.engine.core import EngineCoreProc
-from vllm.v1.engine.core_client import AsyncMPClient, coalesce_add_requests
+from vllm.v1.engine.core_client import (
+    AsyncMPClient,
+    _with_packed_prompt,
+    coalesce_add_requests,
+)
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 
 ADD = EngineCoreRequestType.ADD
 ADD_BATCH = EngineCoreRequestType.ADD_BATCH
+ABORT = EngineCoreRequestType.ABORT
 ENGINE = b"\x00\x00"
 
 
@@ -35,20 +45,25 @@ def make_request(index: int) -> EngineCoreRequest:
 
 
 class RecordingSocket:
-    def __init__(self) -> None:
+    def __init__(self, complete_sends: bool = True) -> None:
         self.messages: list[tuple[Any, ...]] = []
+        self.complete_sends = complete_sends
+        self.sends: list[asyncio.Future[None]] = []
 
     def send_multipart(self, message, copy: bool = True) -> asyncio.Future[None]:
         self.messages.append(tuple(message))
         future = asyncio.get_running_loop().create_future()
-        future.set_result(None)
+        if self.complete_sends:
+            future.set_result(None)
+        self.sends.append(future)
         return future
 
 
-def make_client() -> tuple[AsyncMPClient, RecordingSocket]:
+def make_client(complete_sends: bool = True) -> tuple[AsyncMPClient, RecordingSocket]:
     """An AsyncMPClient with just the state used to send requests."""
     client = object.__new__(AsyncMPClient)
-    socket = RecordingSocket()
+    socket = RecordingSocket(complete_sends)
+    client.resources = SimpleNamespace(engine_dead=False)  # type: ignore[assignment]
     client.client_index = 0
     client.core_engine = ENGINE
     client.encoder = MsgpackEncoder()
@@ -61,6 +76,22 @@ def make_client() -> tuple[AsyncMPClient, RecordingSocket]:
 
 def message_types(socket: RecordingSocket) -> list[EngineCoreRequestType]:
     return [EngineCoreRequestType(bytes(message[1])) for message in socket.messages]
+
+
+def decode_message(socket: RecordingSocket, index: int, type_: Any = None) -> Any:
+    return MsgpackDecoder(type_).decode(socket.messages[index][2:])
+
+
+async def start_adds(client: AsyncMPClient, count: int) -> list[asyncio.Task[None]]:
+    """Tasks that have each added one request, before the flush has run."""
+    with coalesce_add_requests():
+        tasks = [
+            asyncio.create_task(client.add_request_async(make_request(i)))
+            for i in range(count)
+        ]
+        await asyncio.sleep(0)
+    assert client._pending_adds is not None
+    return tasks
 
 
 def test_adds_of_one_loop_iteration_are_sent_as_one_message():
@@ -124,6 +155,152 @@ def test_send_failure_reaches_every_caller():
     assert client._pending_adds is None
 
 
+def test_request_of_a_caller_cancelled_before_the_send_is_not_sent():
+    client, socket = make_client()
+
+    async def run() -> list[Any]:
+        tasks = await start_adds(client, 3)
+        tasks[1].cancel()
+        return await asyncio.gather(*tasks, return_exceptions=True)
+
+    results = asyncio.run(run())
+
+    assert isinstance(results[1], asyncio.CancelledError)
+    assert results[0] is None and results[2] is None
+    assert message_types(socket) == [ADD_BATCH]
+    decoded = decode_message(socket, 0, list[EngineCoreRequest])
+    assert [request.request_id for request in decoded] == ["request-0", "request-2"]
+
+
+def test_no_message_when_every_caller_is_cancelled_before_the_send():
+    client, socket = make_client()
+
+    async def run() -> None:
+        tasks = await start_adds(client, 2)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.sleep(0)
+
+    asyncio.run(run())
+
+    assert socket.messages == []
+    assert client._pending_adds is None
+
+
+def test_request_of_a_caller_cancelled_during_the_send_is_aborted():
+    client, socket = make_client(complete_sends=False)
+
+    async def run() -> list[Any]:
+        tasks = await start_adds(client, 3)
+        await asyncio.sleep(0)
+        assert message_types(socket) == [ADD_BATCH]
+        tasks[1].cancel()
+        await asyncio.sleep(0)
+        # Not before the requests have been sent.
+        assert message_types(socket) == [ADD_BATCH]
+        socket.sends[0].set_result(None)
+        return await asyncio.gather(*tasks, return_exceptions=True)
+
+    results = asyncio.run(run())
+
+    assert isinstance(results[1], asyncio.CancelledError)
+    assert results[0] is None and results[2] is None
+    assert message_types(socket) == [ADD_BATCH, ABORT]
+    assert len(decode_message(socket, 0, list[EngineCoreRequest])) == 3
+    assert decode_message(socket, 1) == ["request-1"]
+
+
+def test_request_of_a_caller_cancelled_right_after_the_send_is_aborted():
+    client, socket = make_client(complete_sends=False)
+
+    async def run() -> list[Any]:
+        tasks = await start_adds(client, 2)
+        await asyncio.sleep(0)
+        socket.sends[0].set_result(None)
+        await asyncio.sleep(0)
+        # The send is complete, the caller has not resumed yet.
+        tasks[0].cancel()
+        return await asyncio.gather(*tasks, return_exceptions=True)
+
+    results = asyncio.run(run())
+
+    assert isinstance(results[0], asyncio.CancelledError)
+    assert results[1] is None
+    assert message_types(socket) == [ADD_BATCH, ABORT]
+    assert decode_message(socket, 1) == ["request-0"]
+
+
+def test_abort_is_sent_after_the_adds_of_the_same_loop_iteration():
+    client, socket = make_client()
+
+    async def run() -> None:
+        with coalesce_add_requests():
+            await asyncio.gather(
+                client.add_request_async(make_request(0)),
+                client.add_request_async(make_request(1)),
+                client.abort_requests_async(["request-0"]),
+            )
+        await asyncio.sleep(0)
+
+    asyncio.run(run())
+
+    assert message_types(socket) == [ADD_BATCH, ABORT]
+    assert decode_message(socket, 1) == ["request-0"]
+    assert client._pending_adds is None
+
+
+def test_task_created_in_the_scope_adds_one_by_one_after_the_scope():
+    client, socket = make_client()
+
+    async def run() -> None:
+        scope_ended = asyncio.Event()
+
+        async def add_late() -> None:
+            await scope_ended.wait()
+            await asyncio.gather(
+                client.add_request_async(make_request(0)),
+                client.add_request_async(make_request(1)),
+            )
+
+        with coalesce_add_requests():
+            late = asyncio.create_task(add_late())
+            await asyncio.sleep(0)
+        scope_ended.set()
+        await late
+
+    asyncio.run(run())
+
+    assert message_types(socket) == [ADD, ADD]
+
+
+def test_send_failure_after_every_caller_was_cancelled_is_retrieved():
+    client, socket = make_client(complete_sends=False)
+    unhandled: list[dict[str, Any]] = []
+
+    async def run() -> None:
+        asyncio.get_running_loop().set_exception_handler(
+            lambda loop, context: unhandled.append(context)
+        )
+        tasks = await start_adds(client, 2)
+        await asyncio.sleep(0)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        socket.sends[0].set_exception(RuntimeError("engine is dead"))
+        await asyncio.sleep(0)
+        del tasks
+        gc.collect()
+        await asyncio.sleep(0)
+
+    asyncio.run(run())
+    gc.collect()
+
+    assert unhandled == []
+    # The requests never reached the engine, so there is nothing to abort.
+    assert message_types(socket) == [ADD_BATCH]
+
+
 def make_engine() -> tuple[EngineCoreProc, list[Any]]:
     """An EngineCoreProc with just the state used by input handling."""
     engine = object.__new__(EngineCoreProc)
@@ -146,3 +323,54 @@ def test_engine_admits_every_request_of_a_batch():
     engine._handle_client_request(ADD_BATCH, [("a", 0), ("paused", 0), ("b", 1)])
 
     assert added == [("a", 0), ("b", 1)]
+
+
+def test_input_thread_reports_a_rejected_request_and_keeps_the_others():
+    """A request of a batch that fails preprocessing gets its own error; the
+    others are queued for the engine."""
+    identity = (0).to_bytes(2, "little")
+    engine = object.__new__(EngineCoreProc)
+    engine.vllm_config = SimpleNamespace(  # type: ignore[assignment]
+        model_config=SimpleNamespace(enable_prompt_embeds=False)
+    )
+    engine.tensor_ipc_receiver = None
+    engine.input_queue = queue.Queue()
+    engine._make_ready_response = lambda: None  # type: ignore[method-assign,assignment,return-value]
+    rejected: list[str] = []
+
+    def preprocess_add_request(request: EngineCoreRequest) -> Any:
+        if request.request_id == "request-1":
+            raise RuntimeError("bad request")
+        return (request.request_id, 0)
+
+    engine.preprocess_add_request = preprocess_add_request  # type: ignore[method-assign,assignment]
+    engine._handle_request_preproc_error = (  # type: ignore[method-assign]
+        lambda request: rejected.append(request.request_id)
+    )
+
+    ctx = zmq.Context()
+    router = ctx.socket(zmq.ROUTER)
+    try:
+        router.bind("tcp://127.0.0.1:0")
+        address = router.getsockopt_string(zmq.LAST_ENDPOINT)
+        ready_event = threading.Event()
+        threading.Thread(
+            target=engine.process_input_sockets,
+            args=([address], None, identity, ready_event),
+            daemon=True,
+        ).start()
+        assert router.poll(timeout=5000) == zmq.POLLIN
+        assert router.recv_multipart()[0] == identity
+
+        requests = [_with_packed_prompt(make_request(i)) for i in range(3)]
+        router.send_multipart(
+            (identity, ADD_BATCH.value, *MsgpackEncoder().encode(requests))
+        )
+        request_type, admitted = engine.input_queue.get(timeout=5)
+    finally:
+        router.close(linger=0)
+        ctx.term()
+
+    assert request_type == ADD_BATCH
+    assert admitted == [("request-0", 0), ("request-2", 0)]
+    assert rejected == ["request-1"]

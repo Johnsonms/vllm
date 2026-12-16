@@ -86,8 +86,15 @@ _R = TypeVar("_R")  # Return type for collective_rpc
 EngineIdentity = bytes
 
 
-_coalesce_adds: contextvars.ContextVar[bool] = contextvars.ContextVar(
-    "coalesce_adds", default=False
+class _CoalesceScope:
+    """Marks one `coalesce_add_requests` block. Tasks created in the block keep
+    a copy of its context, so the block switches the marker off when it ends."""
+
+    active = True
+
+
+_coalesce_adds: contextvars.ContextVar[_CoalesceScope | None] = contextvars.ContextVar(
+    "coalesce_adds", default=None
 )
 
 
@@ -99,17 +106,20 @@ def coalesce_add_requests() -> Generator[None]:
     The engine schedules a step as soon as it has a request. When the inputs of
     one call are added one message at a time, that step holds only the first of
     them and the others wait for it to finish."""
-    token = _coalesce_adds.set(True)
+    scope = _CoalesceScope()
+    token = _coalesce_adds.set(scope)
     try:
         yield
     finally:
+        scope.active = False
         _coalesce_adds.reset(token)
 
 
 @dataclass
 class _PendingAdds:
-    requests: list[EngineCoreRequest]
-    sent: asyncio.Future[None]
+    # Each request with the future that its caller waits on.
+    adds: list[tuple[EngineCoreRequest, asyncio.Future[None]]]
+    flush: asyncio.Handle
 
 
 def _with_packed_prompt(request: EngineCoreRequest) -> EngineCoreRequest:
@@ -1426,50 +1436,83 @@ class AsyncMPClient(MPClient):
     async def add_request_async(self, request: EngineCoreRequest) -> None:
         request.client_index = self.client_index
         request = _with_packed_prompt(request)
-        if _coalesce_adds.get():
-            # Shielded: a cancelled caller must not cancel the others' send.
-            await asyncio.shield(self._add_coalesced(request))
+        if (scope := _coalesce_adds.get()) is not None and scope.active:
+            sent = self._add_coalesced(request)
+            try:
+                await sent
+            except asyncio.CancelledError:
+                if not sent.cancelled() and sent.exception() is None:
+                    # Cancelled after the send: nothing will read the outputs
+                    # of the request.
+                    self._abort_unread_adds([request.request_id])
+                raise
         else:
             await self._send_input(EngineCoreRequestType.ADD, request)
         self._ensure_output_queue_task()
 
     def _add_coalesced(self, request: EngineCoreRequest) -> asyncio.Future[None]:
         pending = self._pending_adds
+        loop = asyncio.get_running_loop()
         if pending is None:
-            loop = asyncio.get_running_loop()
-            pending = self._pending_adds = _PendingAdds([], loop.create_future())
-            # Runs after the tasks that are already ready to add their request.
-            loop.call_soon(self._send_pending_adds)
-        pending.requests.append(request)
-        return pending.sent
+            # The flush runs after the tasks that are already ready to add
+            # their request.
+            pending = self._pending_adds = _PendingAdds(
+                [], loop.call_soon(self._send_pending_adds)
+            )
+        sent = loop.create_future()
+        pending.adds.append((request, sent))
+        return sent
 
     def _send_pending_adds(self) -> None:
         pending, self._pending_adds = self._pending_adds, None
-        assert pending is not None
-        requests, sent = pending.requests, pending.sent
+        if pending is None:
+            return
+        pending.flush.cancel()
+        # A caller that was cancelled before the send does not add its request.
+        adds = [(request, sent) for request, sent in pending.adds if not sent.done()]
+        if not adds:
+            return
 
         def on_sent(send: asyncio.Future[Any]) -> None:
-            if sent.done():
-                return
-            if send.cancelled():
-                sent.cancel()
-            elif (exc := send.exception()) is not None:
-                sent.set_exception(exc)
-            else:
-                sent.set_result(None)
+            exc = None if send.cancelled() else send.exception()
+            unread = []
+            for request, sent in adds:
+                if sent.done():
+                    # The caller was cancelled during the send.
+                    unread.append(request.request_id)
+                elif send.cancelled():
+                    sent.cancel()
+                elif exc is not None:
+                    sent.set_exception(exc)
+                else:
+                    sent.set_result(None)
+            if unread and not send.cancelled() and exc is None:
+                self._abort_unread_adds(unread)
 
         try:
-            if len(requests) == 1:
-                send = self._send_input(EngineCoreRequestType.ADD, requests[0])
+            if len(adds) == 1:
+                send = self._send_input(EngineCoreRequestType.ADD, adds[0][0])
             else:
-                send = self._send_input(EngineCoreRequestType.ADD_BATCH, requests)
+                send = self._send_input(
+                    EngineCoreRequestType.ADD_BATCH, [request for request, _ in adds]
+                )
         except Exception as e:
-            sent.set_exception(e)
+            for _, sent in adds:
+                sent.set_exception(e)
             return
         asyncio.ensure_future(send).add_done_callback(on_sent)
 
+    def _abort_unread_adds(self, request_ids: list[str]) -> None:
+        with contextlib.suppress(Exception):
+            send = self._send_input(EngineCoreRequestType.ABORT, request_ids)
+            asyncio.ensure_future(send).add_done_callback(
+                lambda send: send.cancelled() or send.exception()
+            )
+
     async def abort_requests_async(self, request_ids: list[str]) -> None:
         if request_ids and not self.resources.engine_dead:
+            # An abort must not reach the engine before the request it is for.
+            self._send_pending_adds()
             await self._send_input(EngineCoreRequestType.ABORT, request_ids)
 
     async def pause_scheduler_async(
