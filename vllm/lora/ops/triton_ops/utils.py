@@ -167,6 +167,56 @@ def _get_lora_b_ptr(
     return _LORA_B_PTR_DICT.get(key)
 
 
+_PACKAGED_LORA_CONFIG_DIR = Path(__file__).parent / "configs"
+
+
+@functools.lru_cache
+def _load_packaged_lora_op_config(op_type: str, add_inputs: bool | None) -> dict | None:
+    gpu_name = current_platform.get_device_name().replace(" ", "_")
+    gpu_name = gpu_name.replace("-", "_")
+    suffix = f"_{str(add_inputs).upper()}" if op_type == "expand" else ""
+    path = _PACKAGED_LORA_CONFIG_DIR / f"{gpu_name}_{op_type.upper()}{suffix}.json"
+    if not path.exists():
+        return None
+    logger.info_once("Using packaged LoRA kernel configs from %s.", path)
+    with open(path) as f:
+        return json.load(f)
+
+
+def _get_packaged_lora_op_config(
+    op_type: str,
+    max_loras: int,
+    num_slices: int,
+    m: int,
+    k: int,
+    n: int,
+    add_inputs: bool | None,
+) -> dict[str, int | None] | None:
+    """Config shipped with vLLM for this GPU, or None.
+
+    Only dense shrink / expand, and only the exact (num_slices, k, n) shapes
+    that were tuned: another model's shapes keep the built-in default instead
+    of borrowing the nearest tuned entry. Batch-invariant mode keeps the
+    default as well. max_loras and m use the nearest tuned key, as
+    user-provided configs do.
+    """
+    if op_type not in ("shrink", "expand") or is_batch_invariant:
+        return None
+    data = _load_packaged_lora_op_config(op_type, add_inputs)
+    if not data:
+        return None
+    data = (
+        data.get(str(max_loras))
+        or data[min(data.keys(), key=lambda x: abs(int(x) - max_loras))]
+    )
+    data = data.get(str(num_slices))
+    if data is None:
+        return None
+    data = data.get(str(m)) or data[min(data.keys(), key=lambda x: abs(int(x) - m))]
+    config = data.get(str(k), {}).get(str(n))
+    return dict(config) if config is not None else None
+
+
 @functools.lru_cache
 def load_lora_op_config(op_type: str, add_inputs: bool | None) -> dict | None:
     user_defined_config_folder = envs.VLLM_TUNED_CONFIG_FOLDER
@@ -285,6 +335,11 @@ def get_lora_op_configs(
     config_data: Any
     config_data = load_lora_op_config(op_type, add_inputs)
     if not config_data:
+        packaged = _get_packaged_lora_op_config(
+            op_type, max_loras, num_slices, m, k, n, add_inputs
+        )
+        if packaged is not None:
+            return packaged
         logger.warning_once("Using default LoRA kernel configs")
         return default
 

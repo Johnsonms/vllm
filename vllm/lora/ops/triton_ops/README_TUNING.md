@@ -58,3 +58,16 @@ The `gpu_name` can be automatically detected by calling `torch.cuda.get_device_n
 
 Optimal kernel configuration files are saved as JSON files with the structure `config_data[max_loras][num_slices][m][k][n][i]`,
 where `i` is an optional dimension in the `fused_moe_lora` configuration, representing the intermediate size of the MoE layer.
+
+### Packaged Configs
+
+When `VLLM_TUNED_CONFIG_FOLDER` has no file for a dense shrink / expand op,
+vLLM looks in `vllm/lora/ops/triton_ops/configs/` for a file with the same
+name. A packaged entry is used only when `num_slices`, `k` and `n` match the
+call exactly; any other shape keeps the built-in default. Batch-invariant mode
+always keeps the default.
+
+`benchmarks/kernels/benchmark_lora_tune.py` writes these files. It times each
+candidate with CUDA graphs and keeps a candidate only if its output matches
+the default config. Its docstring gives the command used for the shipped H100
+files (Qwen3-8B shapes, rank 16, one adapter).
