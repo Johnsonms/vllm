@@ -4,6 +4,7 @@
 import json
 import logging
 import os
+import pickle
 import subprocess
 import sys
 import textwrap
@@ -6409,6 +6410,19 @@ def test_ir_op_priority_str():
         priority_config = IrOpPriorityConfig(
             rms_norm=["vllm_c", 4, "native"]  # type: ignore[list-item]
         )
+
+
+def test_kernel_config_records_user_ir_ops():
+    """Ops whose priority the user set are known after defaults are appended."""
+    from vllm.config.kernel import IrOpPriorityConfig, KernelConfig
+
+    kernel_config = KernelConfig(ir_op_priority=IrOpPriorityConfig(rms_norm=["native"]))
+    config = VllmConfig(kernel_config=kernel_config)
+    config.kernel_config.set_platform_defaults(config)
+
+    assert config.kernel_config.user_ir_ops == {"rms_norm"}
+    assert pickle.loads(pickle.dumps(config.kernel_config)).user_ir_ops == {"rms_norm"}
+    assert VllmConfig().kernel_config.user_ir_ops == frozenset()
 
 
 def test_ir_op_priority_ctx():

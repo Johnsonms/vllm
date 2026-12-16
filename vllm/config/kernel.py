@@ -675,6 +675,11 @@ class KernelConfig:
         factors["ir_op_priority"] = get_compile_factors(self.ir_op_priority, set())
         return factors
 
+    @property
+    def user_ir_ops(self) -> frozenset[str]:
+        """IR ops whose priority the user set explicitly."""
+        return getattr(self, "_user_ir_ops", frozenset())
+
     def set_platform_defaults(self, vllm_config: "VllmConfig") -> None:
         """Set platform-specific defaults for the kernel config."""
         from vllm.platforms import current_platform
@@ -693,6 +698,10 @@ class KernelConfig:
             )
         bind_passthrough_all2all_backend(self.moe_backend, vllm_config.parallel_config)
 
+        if not hasattr(self, "_user_ir_ops"):  # before any defaults are appended
+            self._user_ir_ops = frozenset(
+                op for op, priority in asdict(self.ir_op_priority).items() if priority
+            )
         platform_op_priority = current_platform.get_default_ir_op_priority(vllm_config)
         logger.debug(
             "Setting platform-specific IR op priority defaults: %s, user-defined: %s",

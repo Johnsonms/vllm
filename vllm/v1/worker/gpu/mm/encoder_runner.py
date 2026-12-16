@@ -46,6 +46,7 @@ class EncoderRunner:
         cudagraph_manager: "EncoderCudaGraphManager | None" = None,
         enable_timing: bool = False,
         compiled: bool = False,
+        user_ir_ops: Collection[str] = (),
     ):
         self.model = model
         self.max_num_tokens = max_num_tokens
@@ -59,10 +60,12 @@ class EncoderRunner:
         self.encoder_timing_registry: dict[str, EncoderTimingStats] = {}
         self._timing_lock = threading.Lock()
         # The native IR impls rely on Inductor fusing them; eager, prefer kernels.
-        self.eager_ir_priority = [
+        self.ir_priority = [
             (op, ["vllm_c", "native"])
             for op in (ir.ops.rms_norm, ir.ops.fused_add_rms_norm)
-            if not compiled and op.get_priority() == ["native"]
+            if not compiled
+            and op.name not in user_ir_ops
+            and op.get_priority() == ["native"]
         ]
 
         self.inputs_embeds = torch.zeros(
@@ -80,9 +83,16 @@ class EncoderRunner:
         from vllm.distributed.parallel_state import graph_capture
         from vllm.platforms import current_platform
 
-        with graph_capture(device=self.device):
+        with graph_capture(device=self.device), self._ir_kernels():
             manager.capture(graph_pool=current_platform.graph_pool_handle())
             torch.accelerator.synchronize()
+
+    @contextmanager
+    def _ir_kernels(self):
+        with ExitStack() as stack:
+            for op, priority in self.ir_priority:
+                stack.enter_context(op.set_priority(priority))
+            yield
 
     def clear(self) -> None:
         if self.cudagraph_manager is not None:
@@ -201,20 +211,19 @@ class EncoderRunner:
             [mm_kwargs[i] for i in order], device=self.device, pin_memory=PIN_MEMORY
         ):
             cg_manager = self.cudagraph_manager
-            cudagraph_output = (
-                cg_manager.execute(mm_kwargs_batch)
-                if cg_manager is not None
-                and cg_manager.is_captured()
-                and cg_manager.supports_batch(modality, mm_kwargs_batch)
-                else None
-            )
-            if cudagraph_output is not None:
-                batch_outputs = cudagraph_output
-            else:
-                with ExitStack() as stack:
-                    for op, priority in self.eager_ir_priority:
-                        stack.enter_context(op.set_priority(priority))
-                    batch_outputs = self.model.embed_multimodal(**mm_kwargs_batch)
+            with self._ir_kernels():
+                cudagraph_output = (
+                    cg_manager.execute(mm_kwargs_batch)
+                    if cg_manager is not None
+                    and cg_manager.is_captured()
+                    and cg_manager.supports_batch(modality, mm_kwargs_batch)
+                    else None
+                )
+                batch_outputs = (
+                    cudagraph_output
+                    if cudagraph_output is not None
+                    else self.model.embed_multimodal(**mm_kwargs_batch)
+                )
             sanity_check_mm_encoder_outputs(batch_outputs, expected_num_items=num_items)
             encoder_outputs.extend(batch_outputs)
         return [encoder_outputs[i] for i in np.argsort(order)]
