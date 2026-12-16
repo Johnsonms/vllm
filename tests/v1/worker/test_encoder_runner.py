@@ -18,6 +18,8 @@ import numpy as np
 import pytest
 import torch
 
+import vllm.kernels  # noqa: F401 registers the IR kernels
+from vllm import ir
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.models.interfaces import SupportsEncoderCudaGraph
 from vllm.multimodal.inputs import (
@@ -407,6 +409,93 @@ def test_execute_mm_encoder_sorts_by_modality():
         outputs = runner.execute_mm_encoder(mm_kwargs)
     assert group.call_args.args[0] == [mm_kwargs[i] for i in (1, 3, 0, 2)]
     assert [int(o) for o in outputs] == [0, 1, 2, 3]
+
+
+@pytest.mark.skipif(
+    "vllm_c" not in ir.ops.rms_norm.supported_providers(),
+    reason="needs the vllm_c RMSNorm kernel",
+)
+@pytest.mark.parametrize(
+    ("compiled", "user_ir_ops", "expected"),
+    [
+        (False, (), ["vllm_c", "native"]),
+        (True, (), ["native"]),
+        (False, ("rms_norm",), ["native"]),
+    ],
+)
+@pytest.mark.parametrize("cudagraph", [False, True])
+def test_eager_encoder_prefers_ir_kernels_over_native(
+    compiled, user_ir_ops, expected, cudagraph
+):
+    """Native IR impls rely on Inductor fusion: an encoder that is not compiled
+    must run RMSNorm as the vllm_c kernel, also when capturing graphs and in the
+    graph manager's eager fallback, unless the user set the priority, without
+    leaking to the LM."""
+    seen = []
+
+    def encode(*args, **kwargs):
+        seen.append(ir.ops.rms_norm.get_priority())
+        return [torch.ones(1, 1)]
+
+    cudagraph_manager = None
+    if cudagraph:
+        cudagraph_manager = MagicMock(capture=encode, execute=encode)
+        cudagraph_manager.is_captured.return_value = True
+        cudagraph_manager.supports_batch.return_value = True
+    model = MagicMock()
+    model.embed_multimodal.side_effect = encode
+    with ir.ops.rms_norm.set_priority(["native"]):
+        runner = EncoderRunner(
+            model=model,
+            max_num_tokens=64,
+            hidden_size=HIDDEN,
+            encoder_cache=EncoderCache(),
+            dtype=torch.float32,
+            device=torch.device("cpu"),
+            cudagraph_manager=cudagraph_manager,
+            compiled=compiled,
+            user_ir_ops=user_ir_ops,
+        )
+        with (
+            patch("vllm.distributed.parallel_state.graph_capture"),
+            patch(
+                "vllm.v1.worker.gpu.mm.encoder_runner.group_and_batch_mm_kwargs",
+                return_value=[("image", 1, {"x": 0})],
+            ),
+        ):
+            if cudagraph:
+                runner.capture()
+            runner.execute_mm_encoder([("image", 0)])
+        assert ir.ops.rms_norm.get_priority() == ["native"]
+    assert seen == [expected] * (2 if cudagraph else 1)
+
+
+def test_eager_encoder_keeps_user_ir_priority_after_config_replace():
+    """A config rebuilt from its fields (as for a draft model) still knows which
+    IR priorities the user set: those stay, the others are switched."""
+    from vllm.config import VllmConfig, replace
+    from vllm.config.kernel import IrOpPriorityConfig, KernelConfig
+
+    kernel_config = KernelConfig(ir_op_priority=IrOpPriorityConfig(rms_norm=["native"]))
+    config = VllmConfig(kernel_config=kernel_config)
+    # A new VllmConfig appends the platform defaults again.
+    config = VllmConfig(
+        kernel_config=replace(config.kernel_config, moe_backend="triton")
+    )
+    with (
+        ir.ops.rms_norm.set_priority(["native"]),
+        ir.ops.fused_add_rms_norm.set_priority(["native"]),
+    ):
+        runner = EncoderRunner(
+            model=MagicMock(),
+            max_num_tokens=64,
+            hidden_size=HIDDEN,
+            encoder_cache=EncoderCache(),
+            dtype=torch.float32,
+            device=torch.device("cpu"),
+            user_ir_ops=config.kernel_config.user_ir_ops,
+        )
+    assert [op.name for op, _ in runner.ir_priority] == ["fused_add_rms_norm"]
 
 
 def test_execute_mm_encoder_is_a_noop_without_scheduled_items():

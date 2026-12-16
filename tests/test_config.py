@@ -4,6 +4,7 @@
 import json
 import logging
 import os
+import pickle
 import subprocess
 import sys
 import textwrap
@@ -6409,6 +6410,42 @@ def test_ir_op_priority_str():
         priority_config = IrOpPriorityConfig(
             rms_norm=["vllm_c", 4, "native"]  # type: ignore[list-item]
         )
+
+
+def test_kernel_config_records_user_ir_ops():
+    """Ops whose priority the user set are known after defaults are appended."""
+    from vllm.config.kernel import IrOpPriorityConfig, KernelConfig
+
+    kernel_config = KernelConfig(ir_op_priority=IrOpPriorityConfig(rms_norm=["native"]))
+    config = VllmConfig(kernel_config=kernel_config)
+    config.kernel_config.set_platform_defaults(config)
+
+    assert config.kernel_config.user_ir_ops == {"rms_norm"}
+    assert pickle.loads(pickle.dumps(config.kernel_config)).user_ir_ops == {"rms_norm"}
+    assert VllmConfig().kernel_config.user_ir_ops == frozenset()
+
+
+def test_kernel_config_user_ir_ops_survives_replace():
+    """A config rebuilt from its fields (e.g. the draft model's) keeps the
+    record, and it stays out of repr, equality and the compile factors."""
+    from vllm.config.kernel import IrOpPriorityConfig, KernelConfig
+
+    kernel_config = KernelConfig(ir_op_priority=IrOpPriorityConfig(rms_norm=["native"]))
+    config = VllmConfig(kernel_config=kernel_config)
+    # A new VllmConfig appends the platform defaults again.
+    rebuilt = VllmConfig(
+        kernel_config=replace(config.kernel_config, moe_backend="triton")
+    )
+
+    assert rebuilt.kernel_config is not config.kernel_config
+    assert rebuilt.kernel_config.ir_op_priority.fused_add_rms_norm
+    assert rebuilt.kernel_config.user_ir_ops == {"rms_norm"}
+
+    default = KernelConfig()
+    recorded = replace(default, user_ir_ops={"rms_norm"})
+    assert recorded == default
+    assert repr(recorded) == repr(default)
+    assert recorded.compile_factors() == default.compile_factors()
 
 
 def test_ir_op_priority_ctx():

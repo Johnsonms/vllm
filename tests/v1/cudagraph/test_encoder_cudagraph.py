@@ -889,6 +889,7 @@ def test_eonly_capture_preserves_outputs_across_replay_and_fallback(profile_only
     encoder = object.__new__(EncoderRunner)
     encoder.device = device
     encoder.cudagraph_manager = manager
+    encoder.ir_priority = []
     runner = object.__new__(MMEncoderModelRunner)
     runner.model_state = SimpleNamespace(encoder_runner=encoder)
     # No decoder manager is installed: capture must be encoder-only.
