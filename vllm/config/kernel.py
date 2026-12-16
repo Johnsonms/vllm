@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import contextlib
+import dataclasses
 from collections.abc import Iterable
 from dataclasses import asdict, fields
-from typing import TYPE_CHECKING, Any, Final, Literal, get_args
+from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, get_args
 
 from pydantic import Field, field_validator
 
@@ -401,6 +402,12 @@ class KernelConfig:
     v0.34.0. Kernels will be selected by the platform, as for other custom ops.
     """
 
+    user_ir_ops: Annotated[set[str] | None, Field(exclude=True)] = dataclasses.field(
+        default=None, repr=False, compare=False
+    )
+    """IR ops whose priority the user set. Not an option: recorded by
+    `set_platform_defaults` before the platform defaults are appended."""
+
     enable_flashinfer_autotune: bool = RuntimeDefault()
     """Benchmark FlashInfer kernel implementations during warmup and use the
     fastest. Enabled by default except at `-O0`; disable for faster startup."""
@@ -664,6 +671,7 @@ class KernelConfig:
             "enable_flashinfer_mm_encoder_autotune",
             "enable_rocm_segmented_attn_autotune",
             "enable_rocm_aiter_gemm_warmup",
+            "user_ir_ops",
         }
         if self.linear_backend_per_quant is None:
             ignored_factors.add("linear_backend_per_quant")
@@ -674,11 +682,6 @@ class KernelConfig:
         factors = get_compile_factors(self, ignored_factors | {"ir_op_priority"})
         factors["ir_op_priority"] = get_compile_factors(self.ir_op_priority, set())
         return factors
-
-    @property
-    def user_ir_ops(self) -> frozenset[str]:
-        """IR ops whose priority the user set explicitly."""
-        return getattr(self, "_user_ir_ops", frozenset())
 
     def set_platform_defaults(self, vllm_config: "VllmConfig") -> None:
         """Set platform-specific defaults for the kernel config."""
@@ -698,10 +701,10 @@ class KernelConfig:
             )
         bind_passthrough_all2all_backend(self.moe_backend, vllm_config.parallel_config)
 
-        if not hasattr(self, "_user_ir_ops"):  # before any defaults are appended
-            self._user_ir_ops = frozenset(
+        if self.user_ir_ops is None:  # before any defaults are appended
+            self.user_ir_ops = {
                 op for op, priority in asdict(self.ir_op_priority).items() if priority
-            )
+            }
         platform_op_priority = current_platform.get_default_ir_op_priority(vllm_config)
         logger.debug(
             "Setting platform-specific IR op priority defaults: %s, user-defined: %s",

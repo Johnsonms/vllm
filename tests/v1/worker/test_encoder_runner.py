@@ -442,9 +442,11 @@ def test_eager_encoder_prefers_ir_kernels_over_native(
         cudagraph_manager = MagicMock(capture=encode, execute=encode)
         cudagraph_manager.is_captured.return_value = True
         cudagraph_manager.supports_batch.return_value = True
+    model = MagicMock()
+    model.embed_multimodal.side_effect = encode
     with ir.ops.rms_norm.set_priority(["native"]):
         runner = EncoderRunner(
-            model=MagicMock(),
+            model=model,
             max_num_tokens=64,
             hidden_size=HIDDEN,
             encoder_cache=EncoderCache(),
@@ -454,7 +456,6 @@ def test_eager_encoder_prefers_ir_kernels_over_native(
             compiled=compiled,
             user_ir_ops=user_ir_ops,
         )
-        runner.model.embed_multimodal.side_effect = encode
         with (
             patch("vllm.distributed.parallel_state.graph_capture"),
             patch(
@@ -467,6 +468,34 @@ def test_eager_encoder_prefers_ir_kernels_over_native(
             runner.execute_mm_encoder([("image", 0)])
         assert ir.ops.rms_norm.get_priority() == ["native"]
     assert seen == [expected] * (2 if cudagraph else 1)
+
+
+def test_eager_encoder_keeps_user_ir_priority_after_config_replace():
+    """A config rebuilt from its fields (as for a draft model) still knows which
+    IR priorities the user set: those stay, the others are switched."""
+    from vllm.config import VllmConfig, replace
+    from vllm.config.kernel import IrOpPriorityConfig, KernelConfig
+
+    kernel_config = KernelConfig(ir_op_priority=IrOpPriorityConfig(rms_norm=["native"]))
+    config = VllmConfig(kernel_config=kernel_config)
+    # A new VllmConfig appends the platform defaults again.
+    config = VllmConfig(
+        kernel_config=replace(config.kernel_config, moe_backend="triton")
+    )
+    with (
+        ir.ops.rms_norm.set_priority(["native"]),
+        ir.ops.fused_add_rms_norm.set_priority(["native"]),
+    ):
+        runner = EncoderRunner(
+            model=MagicMock(),
+            max_num_tokens=64,
+            hidden_size=HIDDEN,
+            encoder_cache=EncoderCache(),
+            dtype=torch.float32,
+            device=torch.device("cpu"),
+            user_ir_ops=config.kernel_config.user_ir_ops,
+        )
+    assert [op.name for op, _ in runner.ir_priority] == ["fused_add_rms_norm"]
 
 
 def test_execute_mm_encoder_is_a_noop_without_scheduled_items():
