@@ -69,11 +69,14 @@ is also kept in batch-invariant mode, for the `kernel` split-K reduction, for
 the FP8 ops, and for expand inputs other than the fp32 shrink output, since
 the packaged entries were not tuned for those.
 
-`benchmarks/kernels/benchmark_lora_tune.py` writes these files. It times each
-candidate with CUDA graphs, keeps a candidate only if its output matches the
-default config, and re-times the winner against the default (alternating, 4
-rounds); an entry keeps the default unless the winner is at least 2 % faster.
-Batches stop at 256: larger batches reuse the 256 entry, which CUDA graph
-capture compiles, so prefill adds no Triton compile on a live request. Its
+`benchmarks/kernels/benchmark_lora_tune.py` writes these files. It searches a
+fixed grid, times each candidate with CUDA graphs, keeps a candidate only if
+its output matches the default config, and re-times the three fastest against
+the default (alternating, 4 rounds); an entry keeps the default unless the best
+of them is at least 2 % faster, so a win inside that margin is not shipped.
+Batches stop at 256: larger batches reuse the 256 entry. With the default CUDA
+graph sizes, graph capture compiles the variants these entries use, so prefill
+showed no Triton JIT warning on live requests in our 32 served test rounds
+(H100). With other capture sizes a first-use compile can still happen. Its
 docstring gives the command used for the shipped H100 files (Qwen3-8B shapes,
 rank 16, one and four adapters).

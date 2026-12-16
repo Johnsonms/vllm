@@ -26,6 +26,10 @@ TUNED = {
     "num_stages": 1,
     "max_nreg": None,
 }
+# One config per (max_loras key, m key), so a wrong nearest-key pick shows.
+NL2_M64 = dict(TUNED, block_k=32)
+NL5_M1 = dict(TUNED, num_warps=4)
+NL5_M64 = dict(TUNED, block_k=32, num_warps=4)
 
 
 @pytest.fixture
@@ -43,7 +47,10 @@ def _clear():
 @pytest.fixture
 def packaged(monkeypatch, tmp_path):
     # config_data[max_loras][num_slices][m][k][n]
-    data = {"2": {"3": {"1": {"4096": {"16": TUNED}}, "64": {"4096": {"16": TUNED}}}}}
+    data = {
+        "2": {"3": {"1": {"4096": {"16": TUNED}}, "64": {"4096": {"16": NL2_M64}}}},
+        "5": {"3": {"1": {"4096": {"16": NL5_M1}}, "64": {"4096": {"16": NL5_M64}}}},
+    }
     (tmp_path / "NVIDIA_H100_80GB_HBM3_SHRINK.json").write_text(json.dumps(data))
     monkeypatch.setattr(lora_utils, "_PACKAGED_LORA_CONFIG_DIR", tmp_path)
     monkeypatch.setattr(
@@ -83,8 +90,25 @@ def _default(**kw):
 
 def test_exact_shape_uses_packaged_config(packaged):
     assert _shrink() == TUNED
+    assert _shrink(batch=64) == NL2_M64
+    assert _shrink(max_loras=5) == NL5_M1
+    assert _shrink(max_loras=5, batch=64) == NL5_M64
+
+
+@pytest.mark.parametrize(
+    "max_loras,batch,expected",
+    [
+        (2, 8, TUNED),  # m 8 is nearer to 1 than to 64
+        (2, 48, NL2_M64),  # m 48 is nearer to 64
+        (3, 1, TUNED),  # max_loras 3 is nearer to 2 than to 5
+        (4, 1, NL5_M1),  # max_loras 4 is nearer to 5
+        (4, 48, NL5_M64),
+        (9, 40, NL5_M64),  # above both: the largest keys
+    ],
+)
+def test_nearest_key(packaged, max_loras, batch, expected):
     # m and max_loras use the nearest tuned key, as user configs do.
-    assert _shrink(batch=48, max_loras=3) == TUNED
+    assert _shrink(max_loras=max_loras, batch=batch) == expected
 
 
 @pytest.mark.parametrize(
@@ -125,7 +149,31 @@ def test_no_packaged_file_keeps_default(packaged, monkeypatch):
 def test_batch_above_tuned_range_uses_largest_entry(packaged):
     # Prefill batches above the largest tuned m reuse that entry (compiled by
     # CUDA graph capture), instead of a default variant compiled on first use.
-    assert _shrink(batch=8192) == TUNED
+    assert _shrink(batch=8192) == NL2_M64
+    assert _shrink(batch=8192, max_loras=5) == NL5_M64
+
+
+def test_expand_uses_the_expand_true_file(packaged):
+    # Expand reads <GPU>_EXPAND_<ADD_INPUTS>.json; k = rank, n = output size.
+    mine = dict(TUNED, block_k=16, split_k=1)
+    data = {"2": {"3": {"1": {"16": {"4096": mine}}}}}
+    (packaged / "NVIDIA_H100_80GB_HBM3_EXPAND_TRUE.json").write_text(json.dumps(data))
+    _clear()
+
+    def expand(add_inputs):
+        return lora_utils.get_lora_op_configs(
+            "expand",
+            max_loras=2,
+            batch=1,
+            hidden_size=4096,
+            rank=16,
+            num_slices=3,
+            add_inputs=add_inputs,
+        )
+
+    assert expand(True) == mine
+    # No EXPAND_FALSE file: the built-in default.
+    assert expand(False) == lora_utils.get_default_lora_op_config("expand", 1, 16, 3)
 
 
 def test_allow_packaged_false_keeps_default(packaged):

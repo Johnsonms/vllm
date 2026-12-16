@@ -12,7 +12,10 @@ For each shape and batch size:
    alternating between the two, `--retime-rounds` times each.
 3. The entry keeps the candidate with the best median ratio only if it beats
    the default by at least `--min-gain`. Otherwise the entry is the built-in
-   default, so a noisy win is never shipped.
+   default: a win inside the `--min-gain` margin is not shipped.
+
+The result is the best config of the searched grid, re-timed; configs outside
+the grid are not tried.
 
 The kernels run as the LoRA linear layers call them: shrink with 16-bit
 inputs and the atomic split-K reduction, expand with the fp32 shrink output

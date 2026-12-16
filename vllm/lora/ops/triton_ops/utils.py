@@ -199,9 +199,10 @@ def _get_packaged_lora_op_config(
     as well, and so do callers that pass allow_packaged=False to
     get_lora_op_configs (kernel variants that were not tuned). max_loras and
     m use the nearest tuned key, as user-provided configs do. Batches above
-    the largest tuned m (prefill) reuse its config; the shipped files stop at
-    m = 256 so that CUDA graph capture compiles every variant used at run time
-    (see DEFAULT_BATCHES in benchmarks/kernels/benchmark_lora_tune.py).
+    the largest tuned m (prefill) reuse its config. The shipped files stop at
+    m = 256 so that, with the default CUDA graph sizes, graph capture compiles
+    the variants used at run time (see DEFAULT_BATCHES in
+    benchmarks/kernels/benchmark_lora_tune.py).
     """
     if op_type not in ("shrink", "expand") or is_batch_invariant:
         return None
