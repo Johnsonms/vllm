@@ -2444,6 +2444,18 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
 class FlashInferImpl(AttentionImpl):
     can_return_lse_for_decode: bool = True
     supports_dcp: bool = True
+    # (bound KV cache tensor, its data_ptr, layout, attention views, cache
+    # update views); see _get_kv_cache_views. Reset by clear_layer_kv_caches.
+    _kv_view_cache: (
+        tuple[
+            torch.Tensor,
+            int,
+            KVCacheLayout,
+            tuple[torch.Tensor, tuple[torch.Tensor, ...]],
+            tuple[torch.Tensor, torch.Tensor],
+        ]
+        | None
+    ) = None
 
     def __init__(
         self,
@@ -2643,6 +2655,76 @@ class FlashInferImpl(AttentionImpl):
 
         return query
 
+    def _get_kv_cache_views(
+        self, kv_cache: torch.Tensor, kv_cache_layout: KVCacheLayout
+    ) -> tuple[
+        tuple[torch.Tensor, tuple[torch.Tensor, ...]],
+        tuple[torch.Tensor, torch.Tensor],
+    ]:
+        """K/V views of a non-NVFP4 KV cache, built once per bound tensor.
+
+        With piecewise CUDA graphs the attention op and the KV cache update run
+        in eager mode for every layer of every step, so the permute / split /
+        stride-canonicalization view ops are host overhead on that path. The
+        views only depend on the bound KV cache tensor, so they are cached and
+        rebuilt when a different tensor (or storage) is bound.
+
+        Returns:
+            `((kv_hnd, (k_hnd, v_hnd)), (k_nhd, v_nhd))`: the attention kernel
+            views in the layer view order, and the `(B, N, H, hs)` views that
+            the cache write op takes.
+
+        """
+        cache = self._kv_view_cache
+        if (
+            cache is not None
+            and cache[0] is kv_cache
+            and cache[1] == kv_cache.data_ptr()
+            and cache[2] is kv_cache_layout
+        ):
+            return cache[3], cache[4]
+
+        # (B, H, N, 2*hs) -> ((B, N, H, hs), (B, N, H, hs))
+        k_nhd, v_nhd = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
+
+        # FlashInfer treats uint8 KV cache as NVFP4. vLLM stores FP8 KV cache
+        # as uint8 bytes, so pass FP8 caches with their logical dtype.
+        typed = kv_cache
+        if kv_cache.dtype == torch.uint8:
+            if self.kv_cache_dtype in ("fp8", "fp8_e4m3", torch.float8_e4m3fn):
+                typed = kv_cache.view(torch.float8_e4m3fn)
+            elif self.kv_cache_dtype in ("fp8_e5m2", torch.float8_e5m2):
+                typed = kv_cache.view(torch.float8_e5m2)
+
+        # HND and contiguous
+        kv_hnd = typed.permute(*kv_cache_layout.layer_view_order)
+        # Fix degenerate strides on any size-1 dimension (e.g. num_kv_heads=1
+        # with TP=8).  PyTorch permits non-canonical strides on size-1 dims;
+        # CUDA TMA requires ≥16-byte alignment on all non-outermost strides.
+        # canonicalize_singleton_dim_strides patches metadata via as_strided —
+        # zero-copy.  See vllm.utils.torch_utils.
+        fixed = canonicalize_singleton_dim_strides(kv_hnd)
+        if fixed is not kv_hnd:
+            logger.debug(
+                "Canonicalized degenerate KV cache strides (FlashInfer): "
+                "shape=%s, strides before=%s, strides after=%s",
+                kv_hnd.shape,
+                kv_hnd.stride(),
+                fixed.stride(),
+            )
+        kv_hnd = fixed
+
+        attn_views = (kv_hnd, kv_hnd.split(self.head_size, dim=-1))
+        update_views = (k_nhd, v_nhd)
+        self._kv_view_cache = (
+            kv_cache,
+            kv_cache.data_ptr(),
+            kv_cache_layout,
+            attn_views,
+            update_views,
+        )
+        return attn_views, update_views
+
     def forward(
         self,
         layer: torch.nn.Module,
@@ -2755,17 +2837,6 @@ class FlashInferImpl(AttentionImpl):
         num_actual_tokens = attn_metadata.num_actual_tokens
         kv_cache_layout = attn_metadata.kv_cache_layout
 
-        # FlashInfer treats uint8 KV cache as NVFP4. vLLM stores FP8 KV cache
-        # as uint8 bytes, so pass FP8 caches with their logical dtype.
-        if not self.is_kvcache_nvfp4 and kv_cache.dtype == torch.uint8:
-            fp8_view_dtype = None
-            if self.kv_cache_dtype in ("fp8", "fp8_e4m3", torch.float8_e4m3fn):
-                fp8_view_dtype = torch.float8_e4m3fn
-            elif self.kv_cache_dtype in ("fp8_e5m2", torch.float8_e5m2):
-                fp8_view_dtype = torch.float8_e5m2
-            if fp8_view_dtype is not None:
-                kv_cache = kv_cache.view(fp8_view_dtype)
-
         # Inputs and outputs may be padded for CUDA graphs. Keep the original
         # query for single-token XQA, whose non-ragged API requires one row for
         # every (including padded) decode request.
@@ -2779,30 +2850,14 @@ class FlashInferImpl(AttentionImpl):
         num_decode_tokens = attn_metadata.num_decode_tokens
         num_prefill_tokens = attn_metadata.num_prefill_tokens
 
-        stride_order = kv_cache_layout.layer_view_order
-        kv_cache_permute = kv_cache.permute(*stride_order)  # HND and contiguous
-        # Fix degenerate strides on any size-1 dimension (e.g. num_kv_heads=1
-        # with TP=8).  PyTorch permits non-canonical strides on size-1 dims;
-        # CUDA TMA requires ≥16-byte alignment on all non-outermost strides.
-        # canonicalize_singleton_dim_strides patches metadata via as_strided —
-        # zero-copy.  See vllm.utils.torch_utils.
-        fixed = canonicalize_singleton_dim_strides(kv_cache_permute)
-        if fixed is not kv_cache_permute:
-            logger.debug(
-                "Canonicalized degenerate KV cache strides (FlashInfer): "
-                "shape=%s, strides before=%s, strides after=%s",
-                kv_cache_permute.shape,
-                kv_cache_permute.stride(),
-                fixed.stride(),
-            )
-        kv_cache_permute = fixed
-
-        # Split K/V — zero-copy views. NVFP4 stores K/V as separate head
-        # groups; other dtypes pack K/V in the content dim.
+        # Split K/V — zero-copy views, cached per bound KV cache tensor. NVFP4
+        # stores K/V as separate head groups; other dtypes pack K/V in the
+        # content dim.
         hs = self.head_size
         nvfp4_kv_data = None
         nvfp4_kv_block_scales = None
         if self.is_kvcache_nvfp4:
+            stride_order = kv_cache_layout.layer_view_order
             k_cache, v_cache = kv_cache.split(self.num_kv_heads, dim=1)
             kv_cache_tuple = (
                 canonicalize_singleton_dim_strides(k_cache.permute(*stride_order)),
@@ -2812,7 +2867,9 @@ class FlashInferImpl(AttentionImpl):
                 kv_cache, self.num_kv_heads, hs
             )
         else:
-            kv_cache_tuple = kv_cache_permute.split(hs, dim=-1)
+            kv_cache_permute, kv_cache_tuple = self._get_kv_cache_views(
+                kv_cache, kv_cache_layout
+            )[0]
 
         use_dcp = self.dcp_world_size > 1
         if decode_with_xqa:
@@ -3400,9 +3457,17 @@ class FlashInferImpl(AttentionImpl):
                 )
             else:
                 # (B, H, N, 2*hs) -> ((B, N, H, hs), (B, N, H, hs))
-                k_cache, v_cache = kv_cache.transpose(1, 2).split(
-                    self.head_size, dim=-1
-                )
+                cache = self._kv_view_cache
+                if (
+                    cache is not None
+                    and cache[0] is kv_cache
+                    and cache[1] == kv_cache.data_ptr()
+                ):
+                    k_cache, v_cache = cache[4]
+                else:
+                    k_cache, v_cache = kv_cache.transpose(1, 2).split(
+                        self.head_size, dim=-1
+                    )
             torch.ops._C_cache_ops.reshape_and_cache_flash(
                 key,
                 value,
