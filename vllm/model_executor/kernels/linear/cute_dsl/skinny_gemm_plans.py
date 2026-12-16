@@ -505,10 +505,50 @@ SM100_SKINNY_GEMM_PLANS: dict[tuple[int, int], SkinnyGemmPlan] = {
     },
 }
 
+# B200 only (not measured on B300): 3-token entries for dense Qwen3 TP1 shapes of the
+# table above. Every entry beats cuBLAS by at least 10% under CUDA graph replay; the
+# other Qwen3-8B / Qwen3-32B TP1 shapes gain less than 10% at 3 tokens.
+SM100_B200_EXTRA_TOKEN_COUNTS: dict[tuple[int, int], SkinnyGemmPlan] = {
+    # 8B TP1 o.
+    (4096, 4096): {
+        3: SkinnyGemmConfig(3, 128, 2, vector_width=4, static_k=4096),
+    },
+    # 32B TP1 qkv.
+    (10240, 5120): {
+        3: SkinnyGemmConfig(3, 32, 2, vector_width=4, static_k=5120),
+    },
+    # 32B TP1 gate_up.
+    (51200, 5120): {
+        3: SkinnyGemmConfig(3, 32, 4, vector_width=4, static_k=5120),
+    },
+    # 32B TP1 o.
+    (5120, 8192): {
+        3: SkinnyGemmConfig(3, 32, 4, static_k=8192),
+    },
+    # 8B TP1 down.
+    (4096, 12288): {
+        3: SkinnyGemmConfig(3, 64, 4, vector_width=4, static_k=12288),
+    },
+}
+
+
+def _with_extra_token_counts(
+    plans: dict[tuple[int, int], SkinnyGemmPlan],
+    extra: dict[tuple[int, int], SkinnyGemmPlan],
+) -> dict[tuple[int, int], SkinnyGemmPlan]:
+    """Return `plans` with the per-shape token-count entries of `extra` added."""
+    merged = dict(plans)
+    for shape, shape_plans in extra.items():
+        merged[shape] = {**plans.get(shape, {}), **shape_plans}
+    return merged
+
+
 SKINNY_GEMM_PLANS_BY_CAPABILITY: dict[
     tuple[int, int] | None, dict[tuple[int, int], SkinnyGemmPlan]
 ] = {
-    (10, 0): SM100_SKINNY_GEMM_PLANS,
+    (10, 0): _with_extra_token_counts(
+        SM100_SKINNY_GEMM_PLANS, SM100_B200_EXTRA_TOKEN_COUNTS
+    ),
     # B300: every entry also beats cuBLAS by at least 10% on SM103.
     (10, 3): SM100_SKINNY_GEMM_PLANS,
     (12, 1): SM121_SKINNY_GEMM_PLANS,
