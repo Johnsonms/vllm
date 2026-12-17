@@ -82,6 +82,9 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding import get_rope
+from vllm.model_executor.layers.rotary_embedding.mrope import (
+    precompute_layers_mrope_cos_sin,
+)
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -1668,6 +1671,17 @@ class Qwen3LLMModel(Qwen3Model):
             residual = intermediate_tensors["residual"]
 
         aux_hidden_states = self._maybe_add_hidden_state([], 0, hidden_states, residual)
+        # All layers share one M-RoPE and one `positions`: gather cos/sin once
+        # here instead of once per layer.
+        cos_sin = precompute_layers_mrope_cos_sin(
+            self.layers,
+            self.start_layer,
+            self.end_layer,
+            Qwen3DecoderLayer,
+            positions,
+            hidden_states,
+        )
+        layer_kwargs = {} if cos_sin is None else {"cos_sin": cos_sin}
         for layer_idx, layer in islice(
             enumerate(self.layers), self.start_layer, self.end_layer
         ):
@@ -1675,6 +1689,7 @@ class Qwen3LLMModel(Qwen3Model):
                 positions,
                 hidden_states,
                 residual,
+                **layer_kwargs,
             )
 
             if deepstack_input_embeds is not None and layer_idx in range(

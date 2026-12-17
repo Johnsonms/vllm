@@ -7,7 +7,9 @@ import torch
 
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.rotary_embedding.mrope import (
+    MRotaryEmbedding,
     apply_interleaved_rope,
+    precompute_layers_mrope_cos_sin,
     triton_mrope,
 )
 from vllm.platforms import current_platform
@@ -355,3 +357,100 @@ def test_mrope_torch_compile_tracing(
 
     except Exception as e:
         pytest.fail(f"forward_cuda failed to trace with torch.compile inductor: {e}")
+
+
+@pytest.mark.parametrize(
+    "mrope_section,mrope_interleaved",
+    [([24, 20, 20], True), ([16, 24, 24], False)],
+)
+@pytest.mark.parametrize("num_tokens", [1, 7, 256])
+def test_mrope_precomputed_cos_sin(
+    default_vllm_config,
+    mrope_section: list[int],
+    mrope_interleaved: bool,
+    num_tokens: int,
+):
+    """`forward_native` with cos/sin from `precompute_cos_sin` (computed once
+    per forward and shared by all layers) matches the per-call gather
+    bit for bit."""
+    head_size, num_heads, num_kv_heads, dtype = 128, 8, 2, torch.bfloat16
+    rope = MRotaryEmbedding(
+        head_size=head_size,
+        rotary_dim=head_size,
+        max_position_embeddings=4096,
+        base=1000000.0,
+        is_neox_style=True,
+        dtype=dtype,
+        mrope_section=mrope_section,
+        mrope_interleaved=mrope_interleaved,
+    ).to(device=device)
+    # The hoist only applies when forward() dispatches to forward_native
+    # (custom op disabled, the torch.compile default); force that here.
+    rope.dispatches_native = True
+    positions, query, key = generate_test_data(
+        num_tokens, num_heads, num_kv_heads, head_size, 4096, dtype, device
+    )
+
+    cos_sin = rope.precompute_cos_sin(positions, query)
+    assert cos_sin is not None
+    q_ref, k_ref = rope.forward_native(positions, query.clone(), key.clone())
+    for _ in range(2):  # the same cos/sin is reused by every layer
+        q, k = rope.forward_native_precomputed(
+            positions, query.clone(), key.clone(), cos_sin
+        )
+        torch.testing.assert_close(q, q_ref, atol=0, rtol=0)
+        torch.testing.assert_close(k, k_ref, atol=0, rtol=0)
+
+    # 1-D (text-only) positions and non-native dispatch keep the per-layer path.
+    assert rope.precompute_cos_sin(positions[0], query) is None
+    rope.dispatches_native = False
+    assert rope.precompute_cos_sin(positions, query) is None
+
+
+def test_precompute_layers_mrope_cos_sin_stage_bounds(default_vllm_config):
+    """The per-forward cos/sin helper handles an empty pipeline stage
+    (start_layer == end_layer == num_layers, e.g. a layer partition ending in 0)
+    and layers of another type without indexing past the layer list."""
+
+    class _Attn(torch.nn.Module):
+        def __init__(self, rope: torch.nn.Module):
+            super().__init__()
+            self.rotary_emb = rope
+
+    class _Layer(torch.nn.Module):
+        def __init__(self, rope: torch.nn.Module):
+            super().__init__()
+            self.self_attn = _Attn(rope)
+
+    rope = MRotaryEmbedding(
+        head_size=128,
+        rotary_dim=128,
+        max_position_embeddings=4096,
+        base=1000000.0,
+        is_neox_style=True,
+        dtype=torch.bfloat16,
+        mrope_section=[24, 20, 20],
+        mrope_interleaved=True,
+    )
+    rope.dispatches_native = True
+    layers = torch.nn.ModuleList([_Layer(rope), _Layer(rope)])
+    positions = torch.zeros(3, 4, dtype=torch.long)
+    hidden = torch.zeros(4, 8, dtype=torch.bfloat16)
+
+    # Empty last stage: nothing to index, keep the per-layer path.
+    assert (
+        precompute_layers_mrope_cos_sin(layers, 2, 2, _Layer, positions, hidden) is None
+    )
+    # Layers of another type (forward without `cos_sin`): per-layer path.
+    assert (
+        precompute_layers_mrope_cos_sin(
+            layers, 0, 2, torch.nn.Linear, positions, hidden
+        )
+        is None
+    )
+    # Normal stage, including a non-zero start layer.
+    for start in (0, 1):
+        cos_sin = precompute_layers_mrope_cos_sin(
+            layers, start, 2, _Layer, positions, hidden
+        )
+        assert cos_sin is not None and cos_sin[0].shape == (4, 64)

@@ -37,6 +37,9 @@ from vllm.config import VllmConfig
 from vllm.distributed import get_pp_group
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.layers.rotary_embedding.mrope import (
+    precompute_layers_mrope_cos_sin,
+)
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
@@ -125,6 +128,18 @@ class Qwen3MoeLLMModel(Qwen3MoeModel):
         aux_hidden_states = self._maybe_add_hidden_state(
             [], self.start_layer, hidden_states, residual
         )
+        # All layers share one M-RoPE and one `positions`: gather cos/sin once
+        # here instead of once per layer (subclasses with other layer types
+        # keep the per-layer path).
+        cos_sin = precompute_layers_mrope_cos_sin(
+            self.layers,
+            self.start_layer,
+            self.end_layer,
+            Qwen3MoeDecoderLayer,
+            positions,
+            hidden_states,
+        )
+        layer_kwargs = {} if cos_sin is None else {"cos_sin": cos_sin}
         for layer_idx, layer in islice(
             enumerate(self.layers), self.start_layer, self.end_layer
         ):
@@ -132,6 +147,7 @@ class Qwen3MoeLLMModel(Qwen3MoeModel):
                 positions,
                 hidden_states,
                 residual,
+                **layer_kwargs,
             )
             if deepstack_input_embeds is not None and layer_idx in range(
                 0, len(deepstack_input_embeds)
