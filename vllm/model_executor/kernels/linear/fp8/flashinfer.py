@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+import functools
 from typing import ClassVar
 
 import torch
@@ -25,6 +26,7 @@ from vllm.utils.flashinfer import (
     is_flashinfer_fp8_blockscale_gemm_supported,
     should_use_flashinfer_for_blockscale_fp8_gemm,
 )
+from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import direct_register_custom_op, eager_bypass_custom_op
 
 from .base import (
@@ -395,6 +397,41 @@ class FlashInferTrtllmFp8BlockLinearKernel(CutlassFp8BlockLinearKernel):
         return _trtllm_cutlass_fp8_block_gemm_op(A, B, As, Bs)
 
 
+@functools.cache
+def _num_sms() -> int:
+    return current_platform.num_compute_units()
+
+
+def _cutlass_block_gemm_uses_swap_ab(m: int, n: int, num_sms: int) -> bool:
+    """Mirror of the swap-AB choice in scaled_mm_blockwise_sm100_fp8_dispatch.cuh."""
+    n_tiles = cdiv(n, 128)
+    passes = cdiv(m, 16)
+    return m <= 16 or (
+        m <= 64 and (n_tiles * passes < num_sms or (passes < 4 and n_tiles > num_sms))
+    )
+
+
+def use_trtllm_fp8_block_gemm(m: int, n: int, k: int, num_sms: int) -> bool:
+    """Whether a block-FP8 GEMM runs TRT-LLM rather than CUTLASS (SM100 / SM103)."""
+    # TRT-LLM has no config for K % 256 != 0.
+    if k % 256 != 0:
+        return False
+    if m <= 16 or m > 64:
+        # TRT-LLM is 1.03-1.54x faster than CUTLASS for m * n <= 2^18 and 1-4%
+        # slower at K >= 7168 with 6144 <= N <= 8192 (SM100).
+        return m * n <= 1 << 18 and not (k >= 7168 and 6144 <= n <= 8192)
+    # 16 < m <= 64, measured on SM100 and SM103 with the same winners: TRT-LLM is
+    # faster for narrow N at any m, and wherever CUTLASS still runs its 16-row
+    # swap-AB tiles at m <= 32. CUTLASS wins once it runs non-swap-AB tiles over a
+    # wide N.
+    return (
+        m * n <= 1 << 18
+        or n <= 4096
+        or (n <= 8192 and k > 2048)
+        or (m <= 32 and _cutlass_block_gemm_uses_swap_ab(m, n, num_sms))
+    )
+
+
 def _trtllm_cutlass_fp8_block_gemm_impl(
     A: torch.Tensor, B: torch.Tensor, As: torch.Tensor, Bs: torch.Tensor
 ) -> torch.Tensor:
@@ -408,13 +445,9 @@ def _trtllm_cutlass_fp8_block_gemm_impl(
     config = (get_skinny_fp8_block_gemm_plan(n, k) or {}).get(m)
     if config and (m == 1 or As.stride(0) == 1) and Bs.is_contiguous():
         return shape_dynamic_skinny_fp8_block_gemm(A, As, B, Bs, config)
-    # TRT-LLM has no config for K % 256 != 0. On SM100 it is 1.03-1.54x faster than
-    # CUTLASS for m * n <= 2^18 and 1-4% slower at K >= 7168 with 6144 <= N <= 8192.
     if (
         m > 0
-        and m * n <= 1 << 18
-        and k % 256 == 0
-        and not (k >= 7168 and 6144 <= n <= 8192)
+        and use_trtllm_fp8_block_gemm(m, n, k, _num_sms())
         and (m == 1 or As.stride(0) == 1)
         and Bs.is_contiguous()
     ):

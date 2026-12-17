@@ -28,6 +28,7 @@ from vllm.model_executor.kernels.linear.fp8.cutlass import cutlass_scaled_mm
 from vllm.model_executor.kernels.linear.fp8.flashinfer import (
     FlashInferTrtllmFp8BlockLinearKernel,
     _flashinfer_fp8_blockscale_gemm_impl,
+    use_trtllm_fp8_block_gemm,
 )
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     per_token_group_quant_fp8,
@@ -621,6 +622,39 @@ def test_w8a8_block_fp8_trtllm_matmul(M, N, K):
         )
     out = torch.ops.vllm.trtllm_cutlass_fp8_block_gemm(A, B, As, Bs)
     assert torch.equal(out, ref)
+
+
+# (M, N, K) -> TRT-LLM (True) or CUTLASS (False) on 148 SMs (B200 and B300). At
+# 16 < M <= 64 each entry is the faster kernel on both cards.
+@pytest.mark.parametrize(
+    "M,N,K,use_trtllm",
+    [
+        # narrow N: TRT-LLM at any M up to 64
+        (17, 2048, 2048, True),
+        (64, 4096, 17408, True),
+        (64, 8192, 8192, True),
+        (40, 7168, 17408, True),
+        # K = 2048 with a large M * N: CUTLASS
+        (64, 5120, 2048, False),
+        # wide N: TRT-LLM while CUTLASS would run swap-AB, CUTLASS after
+        (17, 34816, 5120, True),
+        (32, 34816, 5120, True),
+        (40, 34816, 5120, False),
+        (17, 12288, 8192, True),
+        (24, 16384, 5120, False),
+        (64, 16384, 17408, False),
+        # M <= 16 and M > 64 keep the M * N <= 2^18 rule
+        (8, 34816, 5120, False),
+        (16, 2048, 4096, True),
+        (16, 6144, 8192, False),
+        (100, 2048, 4096, True),
+        (2048, 2048, 4096, False),
+        # no TRT-LLM config for K % 256 != 0
+        (32, 2048, 384, False),
+    ],
+)
+def test_use_trtllm_fp8_block_gemm(M, N, K, use_trtllm):
+    assert use_trtllm_fp8_block_gemm(M, N, K, num_sms=148) == use_trtllm
 
 
 @pytest.mark.skipif(
