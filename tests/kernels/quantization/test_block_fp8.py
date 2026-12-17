@@ -27,7 +27,9 @@ from vllm.model_executor.kernels.linear.fp8.b12x import (
 from vllm.model_executor.kernels.linear.fp8.cutlass import cutlass_scaled_mm
 from vllm.model_executor.kernels.linear.fp8.flashinfer import (
     FlashInferTrtllmFp8BlockLinearKernel,
+    _cutlass_block_gemm_uses_swap_ab,
     _flashinfer_fp8_blockscale_gemm_impl,
+    use_trtllm_fp8_block_gemm,
 )
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     per_token_group_quant_fp8,
@@ -621,6 +623,75 @@ def test_w8a8_block_fp8_trtllm_matmul(M, N, K):
         )
     out = torch.ops.vllm.trtllm_cutlass_fp8_block_gemm(A, B, As, Bs)
     assert torch.equal(out, ref)
+
+
+# (M, N, K) -> TRT-LLM (True) or CUTLASS (False) on 148 SMs (B200 and B300). At
+# 16 < M <= 64 each entry is the faster kernel on both cards.
+@pytest.mark.parametrize(
+    "M,N,K,use_trtllm",
+    [
+        # narrow N: TRT-LLM at any M up to 64
+        (17, 2048, 2048, True),
+        (64, 4096, 17408, True),
+        (64, 8192, 8192, True),
+        (40, 7168, 17408, True),
+        # edges of the narrow-N cases: N 4096 / 8192, K 2048
+        (64, 4096, 2048, True),
+        (64, 8192, 4096, True),
+        (64, 10240, 8192, False),
+        # K = 2048 with a large M * N: CUTLASS
+        (64, 5120, 2048, False),
+        # wide N: TRT-LLM while CUTLASS would run swap-AB, CUTLASS after
+        (17, 34816, 5120, True),
+        (32, 34816, 5120, True),
+        (33, 34816, 5120, False),
+        (40, 34816, 5120, False),
+        # 74 N tiles x 2 passes = 148 CTAs: CUTLASS runs non-swap-AB
+        (32, 9472, 8192, False),
+        (17, 12288, 8192, True),
+        (24, 16384, 5120, False),
+        (64, 16384, 17408, False),
+        # M <= 16 and M > 64 keep the M * N <= 2^18 rule
+        (8, 34816, 5120, False),
+        (16, 2048, 4096, True),
+        (16, 6144, 8192, False),
+        (65, 8192, 8192, False),
+        (100, 2048, 4096, True),
+        (2048, 2048, 4096, False),
+        # no TRT-LLM config for K % 256 != 0
+        (32, 2048, 384, False),
+    ],
+)
+def test_use_trtllm_fp8_block_gemm(M, N, K, use_trtllm):
+    assert use_trtllm_fp8_block_gemm(M, N, K, num_sms=148) == use_trtllm
+
+
+# 80 N tiles x 2 passes = 160 CTAs: CUTLASS runs non-swap-AB on 148 SMs and
+# swap-AB on 170, so the choice follows the SM count.
+@pytest.mark.parametrize("num_sms,use_trtllm", [(148, False), (170, True)])
+def test_use_trtllm_fp8_block_gemm_sm_count(num_sms, use_trtllm):
+    assert use_trtllm_fp8_block_gemm(32, 10240, 8192, num_sms=num_sms) == use_trtllm
+
+
+# The swap-AB choice of scaled_mm_blockwise_sm100_fp8_dispatch.cuh on 148 SMs, for
+# the cases of test_cutlass_fp8_blockwise_scale_gemm plus the M <= 16 / M > 64 ends.
+@pytest.mark.parametrize(
+    "M,N,swap_ab",
+    [
+        (16, 34816, True),
+        (17, 16384, False),
+        (17, 4096, True),
+        (24, 34816, True),
+        (40, 8192, False),
+        (40, 34816, True),
+        (48, 5120, True),
+        (56, 5120, False),
+        (63, 34816, False),
+        (65, 2048, False),
+    ],
+)
+def test_cutlass_block_gemm_uses_swap_ab(M, N, swap_ab):
+    assert _cutlass_block_gemm_uses_swap_ab(M, N, num_sms=148) == swap_ab
 
 
 @pytest.mark.skipif(
