@@ -214,6 +214,7 @@ class Qwen3Attention(nn.Module):
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
+        cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
@@ -222,7 +223,10 @@ class Qwen3Attention(nn.Module):
             q = q_by_head.view(q.shape)
             k_by_head = self.k_norm(k.view(*k.shape[:-1], -1, self.head_dim))
             k = k_by_head.view(k.shape)
-        q, k = self.rotary_emb(positions, q, k)
+        if cos_sin is not None:
+            q, k = self.rotary_emb.forward_native_precomputed(positions, q, k, cos_sin)
+        else:
+            q, k = self.rotary_emb(positions, q, k)
         attn_output = self.attn(q, k, v)
         output, _ = self.o_proj(attn_output)
         return output
@@ -285,6 +289,7 @@ class Qwen3DecoderLayer(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
+        cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # Self Attention
         if residual is None:
@@ -295,6 +300,7 @@ class Qwen3DecoderLayer(nn.Module):
         hidden_states = self.self_attn(
             positions=positions,
             hidden_states=hidden_states,
+            cos_sin=cos_sin,
         )
 
         # Fully Connected

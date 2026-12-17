@@ -7,6 +7,7 @@ import torch
 
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.rotary_embedding.mrope import (
+    MRotaryEmbedding,
     apply_interleaved_rope,
     triton_mrope,
 )
@@ -355,3 +356,51 @@ def test_mrope_torch_compile_tracing(
 
     except Exception as e:
         pytest.fail(f"forward_cuda failed to trace with torch.compile inductor: {e}")
+
+
+@pytest.mark.parametrize(
+    "mrope_section,mrope_interleaved",
+    [([24, 20, 20], True), ([16, 24, 24], False)],
+)
+@pytest.mark.parametrize("num_tokens", [1, 7, 256])
+def test_mrope_precomputed_cos_sin(
+    default_vllm_config,
+    mrope_section: list[int],
+    mrope_interleaved: bool,
+    num_tokens: int,
+):
+    """`forward_native` with cos/sin from `precompute_cos_sin` (computed once
+    per forward and shared by all layers) matches the per-call gather
+    bit for bit."""
+    head_size, num_heads, num_kv_heads, dtype = 128, 8, 2, torch.bfloat16
+    rope = MRotaryEmbedding(
+        head_size=head_size,
+        rotary_dim=head_size,
+        max_position_embeddings=4096,
+        base=1000000.0,
+        is_neox_style=True,
+        dtype=dtype,
+        mrope_section=mrope_section,
+        mrope_interleaved=mrope_interleaved,
+    ).to(device=device)
+    # The hoist only applies when forward() dispatches to forward_native
+    # (custom op disabled, the torch.compile default); force that here.
+    rope.dispatches_native = True
+    positions, query, key = generate_test_data(
+        num_tokens, num_heads, num_kv_heads, head_size, 4096, dtype, device
+    )
+
+    cos_sin = rope.precompute_cos_sin(positions, query)
+    assert cos_sin is not None
+    q_ref, k_ref = rope.forward_native(positions, query.clone(), key.clone())
+    for _ in range(2):  # the same cos/sin is reused by every layer
+        q, k = rope.forward_native_precomputed(
+            positions, query.clone(), key.clone(), cos_sin
+        )
+        torch.testing.assert_close(q, q_ref, atol=0, rtol=0)
+        torch.testing.assert_close(k, k_ref, atol=0, rtol=0)
+
+    # 1-D (text-only) positions and non-native dispatch keep the per-layer path.
+    assert rope.precompute_cos_sin(positions[0], query) is None
+    rope.dispatches_native = False
+    assert rope.precompute_cos_sin(positions, query) is None

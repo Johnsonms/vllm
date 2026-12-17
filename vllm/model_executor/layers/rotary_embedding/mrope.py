@@ -361,6 +361,9 @@ class MRotaryEmbedding(RotaryEmbeddingBase):
         self.mrope_interleaved = mrope_interleaved
         if self.mrope_section:
             assert sum(self.mrope_section) == rotary_dim // 2
+        # True when the custom op is disabled and forward() runs forward_native
+        # (the default under torch.compile), see precompute_cos_sin().
+        self.dispatches_native = not (self._enforce_enable or self.enabled())
 
     def _compute_inv_freq(self, base: float) -> torch.Tensor:
         if self.scaling_factor is None:
@@ -371,6 +374,44 @@ class MRotaryEmbedding(RotaryEmbeddingBase):
         if self.scaling_factor is None:
             return super()._compute_cos_sin_cache()
         return YaRNScalingRotaryEmbedding._compute_cos_sin_cache(self)
+
+    def _gather_cos_sin(
+        self, positions: torch.Tensor, query: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        cos_sin_cache = self._match_cos_sin_cache_dtype(query)
+        cos_sin = cos_sin_cache[positions]
+        cos, sin = cos_sin.chunk(2, dim=-1)
+        if positions.ndim == 2:
+            assert self.mrope_section
+            if self.mrope_interleaved:
+                cos = apply_interleaved_rope(cos, self.mrope_section)
+                sin = apply_interleaved_rope(sin, self.mrope_section)
+            else:
+                cos = torch.cat(
+                    [m[i] for i, m in enumerate(cos.split(self.mrope_section, dim=-1))],
+                    dim=-1,
+                )
+                sin = torch.cat(
+                    [m[i] for i, m in enumerate(sin.split(self.mrope_section, dim=-1))],
+                    dim=-1,
+                )
+        return cos, sin
+
+    def precompute_cos_sin(
+        self, positions: torch.Tensor, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Gather (and for M-RoPE interleave) cos/sin once per forward pass.
+
+        Every decoder layer of a model shares one rotary embedding and one
+        `positions` tensor, so the result can be passed to each layer's
+        `forward_native_precomputed` instead of being recomputed per
+        layer. Under piecewise torch.compile, Inductor cannot share it across
+        the attention split points by itself. Returns None when this op does
+        not dispatch to `forward_native`; callers then keep the per-layer path.
+        """
+        if positions.ndim != 2 or not self.dispatches_native:
+            return None
+        return self._gather_cos_sin(positions, hidden_states)
 
     def forward_native(
         self,
@@ -392,26 +433,29 @@ class MRotaryEmbedding(RotaryEmbeddingBase):
         """
         assert positions.ndim == 1 or positions.ndim == 2
         assert key is not None
+        cos, sin = self._gather_cos_sin(positions, query)
+        return self._rotate_native(positions.shape[-1], query, key, cos, sin)
 
-        cos_sin_cache = self._match_cos_sin_cache_dtype(query)
-        num_tokens = positions.shape[-1]
-        cos_sin = cos_sin_cache[positions]
-        cos, sin = cos_sin.chunk(2, dim=-1)
-        if positions.ndim == 2:
-            assert self.mrope_section
-            if self.mrope_interleaved:
-                cos = apply_interleaved_rope(cos, self.mrope_section)
-                sin = apply_interleaved_rope(sin, self.mrope_section)
-            else:
-                cos = torch.cat(
-                    [m[i] for i, m in enumerate(cos.split(self.mrope_section, dim=-1))],
-                    dim=-1,
-                )
-                sin = torch.cat(
-                    [m[i] for i, m in enumerate(sin.split(self.mrope_section, dim=-1))],
-                    dim=-1,
-                )
+    def forward_native_precomputed(
+        self,
+        positions: torch.Tensor,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        cos_sin: tuple[torch.Tensor, torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """`forward_native` with `cos_sin` from `precompute_cos_sin` for the
+        same `positions`, skipping the per-call gather."""
+        cos, sin = cos_sin
+        return self._rotate_native(positions.shape[-1], query, key, cos, sin)
 
+    def _rotate_native(
+        self,
+        num_tokens: int,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         query_shape = query.shape
         query = query.view(num_tokens, -1, self.head_size)
         query_rot = query[..., : self.rotary_dim]
@@ -564,3 +608,14 @@ class MRotaryEmbedding(RotaryEmbeddingBase):
             )
             for _ in range(3)
         ]
+
+
+def precompute_mrope_cos_sin(
+    rotary_emb: torch.nn.Module, positions: torch.Tensor, hidden_states: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Per-forward cos/sin for models whose decoder layers all share one
+    `MRotaryEmbedding`, or None to keep the per-layer path. Subclasses (which
+    may override `forward_native`) are left on the per-layer path."""
+    if type(rotary_emb) is not MRotaryEmbedding:
+        return None
+    return rotary_emb.precompute_cos_sin(positions, hidden_states)
