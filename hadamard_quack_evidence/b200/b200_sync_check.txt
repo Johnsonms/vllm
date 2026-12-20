@@ -1,0 +1,9 @@
+PR arm served with VLLM_GPU_SYNC_CHECK=error (B200, QuACK 0.6.5): all requests completed, no sync error.
+server up ready_s=70.2 first_token_request_s=0.07 quack_cache_files_at_ready=2 text=' Paris'
+r4_sync_c1 c=1 ok 12 ttft_med 11.58 tpot_med 2.381 tok/s 412.5
+r4_sync_c32 c=32 ok 128 ttft_med 126.27 tpot_med 3.336 tok/s 8310.6
+r4_sync_pre c=4 ok 24 ttft_med 147.53 tpot_med 7.997 tok/s 157.3
+sync-check env in server: VLLM_GPU_SYNC_CHECK=error
+log lines with sync/Traceback/ERROR: 1
+fallback warnings: 0
+SYNCDONE

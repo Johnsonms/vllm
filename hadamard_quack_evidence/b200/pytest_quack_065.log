@@ -1,0 +1,76 @@
+============================= test session starts ==============================
+platform linux -- Python 3.14.6, pytest-9.2.0, pluggy-1.7.0 -- <venv>/bin/python
+CPUs: cpu_count 160, usable 158, cgroup quota 158.0, torch threads 80
+rootdir: <vllm>
+configfile: pyproject.toml
+plugins: anyio-4.16.0
+collecting ... collected 53 items
+
+tests/quantization/test_input_hadamard.py::test_block_hadamard_rotate_preserves_products[16] PASSED [  1%]
+tests/quantization/test_input_hadamard.py::test_block_hadamard_rotate_preserves_products[32] PASSED [  3%]
+tests/quantization/test_input_hadamard.py::test_block_hadamard_rotate_preserves_products[64] PASSED [  5%]
+tests/quantization/test_input_hadamard.py::test_quack_rotation_matches_torch[one-row-1-dtype0] PASSED [  7%]
+tests/quantization/test_input_hadamard.py::test_quack_rotation_matches_torch[one-row-1-dtype1] PASSED [  9%]
+tests/quantization/test_input_hadamard.py::test_quack_rotation_matches_torch[one-row-1-dtype2] PASSED [ 11%]
+tests/quantization/test_input_hadamard.py::test_quack_rotation_matches_torch[one-row-32-dtype0] PASSED [ 13%]
+tests/quantization/test_input_hadamard.py::test_quack_rotation_matches_torch[one-row-32-dtype1] PASSED [ 15%]
+tests/quantization/test_input_hadamard.py::test_quack_rotation_matches_torch[one-row-32-dtype2] PASSED [ 16%]
+tests/quantization/test_input_hadamard.py::test_quack_rotation_matches_torch[one-row-256-dtype0] PASSED [ 18%]
+tests/quantization/test_input_hadamard.py::test_quack_rotation_matches_torch[one-row-256-dtype1] PASSED [ 20%]
+tests/quantization/test_input_hadamard.py::test_quack_rotation_matches_torch[one-row-256-dtype2] PASSED [ 22%]
+tests/quantization/test_input_hadamard.py::test_quack_rotation_matches_torch[3d-1-dtype0] PASSED [ 24%]
+tests/quantization/test_input_hadamard.py::test_quack_rotation_matches_torch[3d-1-dtype1] PASSED [ 26%]
+tests/quantization/test_input_hadamard.py::test_quack_rotation_matches_torch[3d-1-dtype2] PASSED [ 28%]
+tests/quantization/test_input_hadamard.py::test_quack_rotation_matches_torch[3d-32-dtype0] PASSED [ 30%]
+tests/quantization/test_input_hadamard.py::test_quack_rotation_matches_torch[3d-32-dtype1] PASSED [ 32%]
+tests/quantization/test_input_hadamard.py::test_quack_rotation_matches_torch[3d-32-dtype2] PASSED [ 33%]
+tests/quantization/test_input_hadamard.py::test_quack_rotation_matches_torch[3d-256-dtype0] PASSED [ 35%]
+tests/quantization/test_input_hadamard.py::test_quack_rotation_matches_torch[3d-256-dtype1] PASSED [ 37%]
+tests/quantization/test_input_hadamard.py::test_quack_rotation_matches_torch[3d-256-dtype2] PASSED [ 39%]
+tests/quantization/test_input_hadamard.py::test_quack_rotation_matches_torch[strided-1-dtype0] PASSED [ 41%]
+tests/quantization/test_input_hadamard.py::test_quack_rotation_matches_torch[strided-1-dtype1] PASSED [ 43%]
+tests/quantization/test_input_hadamard.py::test_quack_rotation_matches_torch[strided-1-dtype2] PASSED [ 45%]
+tests/quantization/test_input_hadamard.py::test_quack_rotation_matches_torch[strided-32-dtype0] PASSED [ 47%]
+tests/quantization/test_input_hadamard.py::test_quack_rotation_matches_torch[strided-32-dtype1] PASSED [ 49%]
+tests/quantization/test_input_hadamard.py::test_quack_rotation_matches_torch[strided-32-dtype2] PASSED [ 50%]
+tests/quantization/test_input_hadamard.py::test_quack_rotation_matches_torch[strided-256-dtype0] PASSED [ 52%]
+tests/quantization/test_input_hadamard.py::test_quack_rotation_matches_torch[strided-256-dtype1] PASSED [ 54%]
+tests/quantization/test_input_hadamard.py::test_quack_rotation_matches_torch[strided-256-dtype2] PASSED [ 56%]
+tests/quantization/test_input_hadamard.py::test_quack_rotation_compiles PASSED [ 58%]
+tests/quantization/test_input_hadamard.py::test_unsupported_inputs_dispatch_to_torch[cpu] PASSED [ 60%]
+tests/quantization/test_input_hadamard.py::test_unsupported_inputs_dispatch_to_torch[fp64] PASSED [ 62%]
+tests/quantization/test_input_hadamard.py::test_unsupported_inputs_dispatch_to_torch[above-size-cap] PASSED [ 64%]
+tests/quantization/test_input_hadamard.py::test_unsupported_inputs_dispatch_to_torch[unaligned] PASSED [ 66%]
+tests/quantization/test_input_hadamard.py::test_unusable_quack_falls_back_to_torch[None] PASSED [ 67%]
+tests/quantization/test_input_hadamard.py::test_unusable_quack_falls_back_to_torch[_raising] PASSED [ 69%]
+tests/quantization/test_input_hadamard.py::test_unusable_quack_falls_back_to_torch[_not_a_rotation] PASSED [ 71%]
+tests/quantization/test_input_hadamard.py::test_rotates_weight_once_and_input_on_apply PASSED [ 73%]
+tests/quantization/test_input_hadamard.py::test_apply_rotates_only_the_probed_dtype_through_quack[dtype0-kernel_calls0] PASSED [ 75%]
+tests/quantization/test_input_hadamard.py::test_apply_rotates_only_the_probed_dtype_through_quack[dtype1-kernel_calls1] PASSED [ 77%]
+tests/quantization/test_input_hadamard.py::test_checkpoint_rotation_is_checked_and_dropped PASSED [ 79%]
+tests/quantization/test_input_hadamard.py::test_rejects_non_sylvester_and_missing_rotation PASSED [ 81%]
+tests/quantization/test_input_hadamard.py::test_layerwise_reload[True] PASSED [ 83%]
+tests/quantization/test_input_hadamard.py::test_layerwise_reload[False] PASSED [ 84%]
+tests/quantization/test_input_hadamard.py::test_fused_rotation_is_skipped_by_the_wrapper PASSED [ 86%]
+tests/quantization/test_input_hadamard.py::test_rejects_indivisible_input_size PASSED [ 88%]
+tests/quantization/test_input_hadamard.py::test_online_mxfp4_hadamard[16-emulation] SKIPPED [ 90%]
+tests/quantization/test_input_hadamard.py::test_online_mxfp4_hadamard[16-aiter-triton] SKIPPED [ 92%]
+tests/quantization/test_input_hadamard.py::test_online_mxfp4_hadamard[16-aiter-asm] SKIPPED [ 94%]
+tests/quantization/test_input_hadamard.py::test_online_mxfp4_hadamard[256-emulation] SKIPPED [ 96%]
+tests/quantization/test_input_hadamard.py::test_online_mxfp4_hadamard[256-aiter-triton] SKIPPED [ 98%]
+tests/quantization/test_input_hadamard.py::test_online_mxfp4_hadamard[256-aiter-asm] SKIPPED [100%]
+
+=============================== warnings summary ===============================
+tests/quantization/test_input_hadamard.py::test_quack_rotation_matches_torch[one-row-1-dtype0]
+tests/quantization/test_input_hadamard.py::test_quack_rotation_matches_torch[one-row-1-dtype0]
+  <site-packages>/quack/copy_utils.py:15: DeprecationWarning: cutlass.utils.LayoutEnum is deprecated; use cutlass.tensor_utils.LayoutEnum instead. It will be removed in a future release.
+    from cutlass.utils import LayoutEnum, block_copy
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+============================= slowest 5 durations ==============================
+1.03s setup    tests/quantization/test_input_hadamard.py::test_quack_rotation_matches_torch[one-row-1-dtype0]
+0.76s call     tests/quantization/test_input_hadamard.py::test_quack_rotation_compiles
+0.74s call     tests/quantization/test_input_hadamard.py::test_layerwise_reload[True]
+0.40s teardown tests/quantization/test_input_hadamard.py::test_layerwise_reload[True]
+0.35s teardown tests/quantization/test_input_hadamard.py::test_block_hadamard_rotate_preserves_products[16]
+================== 47 passed, 6 skipped, 2 warnings in 15.15s ==================

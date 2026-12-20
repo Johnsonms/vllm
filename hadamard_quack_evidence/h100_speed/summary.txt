@@ -1,0 +1,8 @@
+r1_base {'preflip_tpot': 4.271945429454539, 'c1_tpot': [4.002, 4.002, 4.002], 'c1_ttft': [28.41, 28.13, 28.47], 'c32_toks': [3598.3, 3598.2], 'pre_ttft': [429.1, 429.0], 'end_tpot': 4.003, 'fails': 0, 'quack_compiled_objects': '0'}
+r2_cand {'preflip_tpot': 3.8418481683395074, 'c1_tpot': [3.641, 3.643, 3.642], 'c1_ttft': [26.53, 26.93, 26.58], 'c32_toks': [4098.6, 4100.8], 'pre_ttft': [338.6, 333.4], 'end_tpot': 3.644, 'fails': 0, 'quack_compiled_objects': '1'}
+r3_base {'preflip_tpot': 4.274912070318618, 'c1_tpot': [4.008, 4.009, 4.009], 'c1_ttft': [28.05, 28.13, 28.25], 'c32_toks': [3598.0, 3599.9], 'pre_ttft': [428.4, 427.2], 'end_tpot': 4.006, 'fails': 0, 'quack_compiled_objects': '0'}
+
+cand vs base (medians over servers and runs): c1 TPOT 4.005 -> 3.642 ms (-9.1%); c32 tok/s 3598 -> 4100 (+13.9%); prefill TTFT 428.7 -> 336.0 ms (-21.6%); c1 TTFT 28.19 -> 26.58 ms (-5.7%)
+  ranges: base c1 TPOT 4.002-4.009, cand 3.641-3.643; base c32 3598.0-3599.9, cand 4098.6-4100.8; base pre 427.2-429.1, cand 333.4-338.6
+  greedy identical to first base server: 5 of 8
+  base vs base greedy identical: 5 of 8

@@ -1,0 +1,24 @@
+<scratch>/h5hunt/venv314_m8/lib/python3.14/site-packages/pytest_asyncio/plugin.py:306: PytestDeprecationWarning: The configuration option "asyncio_default_fixture_loop_scope" is unset.
+The event loop scope for asynchronous fixtures will default to the fixture scope. Future versions of pytest-asyncio will default the loop scope for asynchronous fixtures to "function" scope. Set the default fixture loop scope explicitly in order to avoid unexpected behavior in the future. Valid fixture loop scopes are: "function", "class", "module", "package", "session". Set it to "fixture-scope" to keep the current behavior.
+
+  warnings.warn(PytestDeprecationWarning(_DEFAULT_FIXTURE_LOOP_SCOPE_UNSET))
+...............................................ssssss                    [100%]
+=============================== warnings summary ===============================
+tests/quantization/test_input_hadamard.py::test_quack_rotation_matches_torch[one-row-1-dtype0]
+tests/quantization/test_input_hadamard.py::test_quack_rotation_matches_torch[one-row-1-dtype0]
+  <scratch>/h5hunt/venv314_m8/lib/python3.14/site-packages/quack/copy_utils.py:15: DeprecationWarning: cutlass.utils.LayoutEnum is deprecated; use cutlass.tensor_utils.LayoutEnum instead. It will be removed in a future release.
+    from cutlass.utils import LayoutEnum, block_copy
+
+tests/quantization/test_input_hadamard.py::test_quack_rotation_matches_torch[one-row-1-dtype0]
+tests/quantization/test_input_hadamard.py::test_quack_rotation_matches_torch[one-row-32-dtype1]
+tests/quantization/test_input_hadamard.py::test_quack_rotation_matches_torch[one-row-32-dtype2]
+tests/quantization/test_input_hadamard.py::test_quack_rotation_matches_torch[one-row-256-dtype0]
+tests/quantization/test_input_hadamard.py::test_quack_rotation_matches_torch[one-row-256-dtype1]
+tests/quantization/test_input_hadamard.py::test_quack_rotation_matches_torch[one-row-256-dtype2]
+  <scratch>/h5hunt/venv314_m8/lib/python3.14/site-packages/quack/transform/hadamard.py:692: DeprecationWarning: cutlass.utils.smem_allocator.SmemAllocator is deprecated; use cutlass.memory.SmemAllocator instead. It will be removed in a future release.
+    smem = cutlass.utils.SmemAllocator()
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+SKIPPED [6] tests/quantization/test_input_hadamard.py:419: MXFP4 kernels need MX support.
+47 passed, 6 skipped, 8 warnings in 21.40s
